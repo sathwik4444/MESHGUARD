@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.0.0] - 2026-11-26
+
+### 🏗️ Architecture & Structure
+- **Modular Shared Library Architecture (`/usr/local/lib/sathwik-mesh/`)**:
+  - Eliminated duplicate resolver and DNS probe code between `sathwik-dnsd` and `/usr/local/bin/server`.
+  - Extracted unified configuration & atomic resolver library into `/usr/local/lib/sathwik-mesh/common.sh`.
+  - Extracted persistent & CLI RFC 1035 wire-format validator into `/usr/local/lib/sathwik-mesh/dns_probe.py` (supports `--daemon`, `--once`, and `--magicdns`).
+
+### ⚡ Added & Improved
+- **Multi-Server AdGuard Failover**:
+  - Added support for comma-separated or dual AdGuard Tailscale endpoints via `sudo ./block.sh <primary_ip> [secondary_ip]` and `sudo server ip <primary_ip> [secondary_ip]`.
+  - Daemon seamlessly fails over between configured AdGuard servers before dropping to unfiltered router/public DNS.
+- **Arch Linux Broken Custom Repo Recovery**:
+  - `install_tailscale_arch` falls back to `pacman -Sy` when local sync DBs are stale, and isolates official `[core]` / `[extra]` mirrors in a temporary config if a third-party repo in `/etc/pacman.conf` fails to sync (preventing broken custom repos from blocking installation).
+- **Dynamic MagicDNS & AdGuard Resolver Stability**:
+  - Dynamically discovers Tailscale `MagicDNSSuffix` via `tailscale status --json` (removing any hardcoded personal domains) and tunes AdGuard resolver options (`options timeout:2 attempts:2`) without leaking public resolvers (`1.1.1.1`) into AdGuard mode.
+- **Wake-on-Packet UDP Retry & Adaptive Polling**:
+  - `dns_probe.py` retries UDP probes once after a 150ms pause to absorb Android/mobile Wi-Fi DTIM radio wakeup drops, fixing false `OFFLINE` reports in `server status`.
+  - `sathwik-dnsd` backs off steady-state probing from `3s` to `6s` once stable, cutting query log spam and server battery wakeups in half.
+- **New CLI Command (`server logs`)**:
+  - Added `server logs` to inspect recent daemon logs cleanly, plus live systemd daemon health inside `server status`.
+
+### 🐛 Fixed
+- **Systemd 16M Cgroup Memory Wall**: Raised `MemoryMax=16M` to `MemoryMax=64M` and `CPUQuota=5%` (preventing cgroup memory starvation & swapping when Python + notification helpers run).
+- **Zero-PAM Notifications & UID Filtering**: Replaced `sudo` with `setpriv` (when available) and filtered `notify_desktop_users` strictly to human desktop UIDs (`1000..64999`) with active D-Bus sockets, eliminating `sddm` greeter notifications and PAM log spam. Raised notification cooldown to `180s`.
+- **CLI Argument Forwarding**: Fixed `require_root_for_action` (`exec sudo -- "$0" "$@"`) so unprivileged `server ip <ip>` passes arguments cleanly through `sudo`.
+- **Fallback Stub Detection**: `write_fallback_resolv` now checks `/run/systemd/resolve/resolv.conf` if `/run/NetworkManager/resolv.conf` only contains loopback stub entries (`127.x`).
+- **Built-in Epoch Timestamp**: Replaced `$(date +%s)` forks with Bash builtin `printf -v now '%(%s)T' -1`.
+
+---
+
 ## [1.2.1] - 2026-11-03
 
 ### 🐛 Fixed

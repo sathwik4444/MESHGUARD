@@ -1,24 +1,34 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.0.0)
 # Author: Sathwik Inteti (@sathwik4444) <sathwikinteti@gmail.com>
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
 # ==============================================================================
-# Target AdGuard Server : 100.102.245.39 (Tailscale Mesh ACL Protected)
-# Terminal Commands     : server [on | off | auto | status | login | uninstall]
-# Security & Audit      :
-#   - Standard sudo auth for state changes; unprivileged "server status"
-#   - Safe mktemp with 077 umask inside root-owned /run/sathwik-mesh + traps
-#   - Full symlink & systemd-resolved / NetworkManager backup and restoration
-#   - Complete RFC 1035 DNS wire-format response validation (TXID, QR, RCODE,
-#     QDCOUNT, ANCOUNT, and non-zero A-record IP verification)
+# Default AdGuard Server : 100.102.245.39 (Tailscale Mesh ACL Protected)
+# Optional Multi-Server  : sudo ./block.sh <primary_ip> [secondary_ip]
+# Terminal Commands      : server [on | off | auto | status | ip | logs | login | uninstall]
+# Security & Architecture:
+#   - Shared library architecture (common.sh + dns_probe.py) with zero duplication
+#   - Complete RFC 1035 DNS wire-format validation (TXID, QR, RCODE, QD/AN, A-IP)
+#   - Adaptive polling backoff & multi-retry UDP wake-on-packet for mobile servers
+#   - Dynamic MagicDNS suffix discovery (zero hardcoded tailnet domains or DNS leaks)
+#   - Atomic /etc/.resolv.tmp rename(2) swap + Systemd MemoryMax=64M + setpriv notify
 # ==============================================================================
 
 set -euo pipefail
 
-ADGUARD_IP="${1:-${SATHWIK_ADGUARD_IP:-100.102.245.39}}"
+PRIMARY_ARG="${1:-${SATHWIK_ADGUARD_IP:-100.102.245.39}}"
+SECONDARY_ARG="${2:-}"
+if [ -n "$SECONDARY_ARG" ]; then
+    ADGUARD_IPS_RAW="${PRIMARY_ARG},${SECONDARY_ARG}"
+else
+    ADGUARD_IPS_RAW="${PRIMARY_ARG}"
+fi
+
 INSTALL_DIR="/usr/local/lib/sathwik-mesh"
+COMMON_LIB="$INSTALL_DIR/common.sh"
+PROBE_PY="$INSTALL_DIR/dns_probe.py"
 DAEMON_BIN="$INSTALL_DIR/sathwik-dnsd"
 CLI_BIN="/usr/local/bin/server"
 SERVICE_FILE="/etc/systemd/system/sathwik-dnsd.service"
@@ -26,10 +36,8 @@ NM_CONF_FILE="/etc/NetworkManager/conf.d/99-sathwik-dns.conf"
 STATE_DIR="/var/lib/sathwik-mesh"
 BACKUP_DIR="$STATE_DIR/resolver-backup"
 RUN_DIR="/run/sathwik-mesh"
-install -d -m 0755 -o root -g root "$RUN_DIR" 2>/dev/null || mkdir -p "$RUN_DIR" 2>/dev/null || true
 SERVER_IP_FILE="$STATE_DIR/server_ip"
 
-# Legacy files to clean up from older versions
 LEGACY_SUDOERS="/etc/sudoers.d/sathwik-server-cli"
 LEGACY_SERVICES=("dns-failover-guard.service" "dns-adblock-watchdog.service")
 LEGACY_BINS=("/usr/local/bin/dns-failover-guard.sh" "/usr/local/bin/dns-adblock-watchdog.sh")
@@ -40,6 +48,43 @@ YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m'
 BOLD='\033[1m'
+
+validate_ipv4() {
+    local ip="$1"
+    local -a octets=()
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS='.' read -ra octets <<< "$ip"
+    [ "${#octets[@]}" -eq 4 ] || return 1
+    local o
+    for o in "${octets[@]}"; do
+        [ "$((10#$o))" -le 255 ] || return 1
+    done
+    return 0
+}
+
+normalize_ip_list() {
+    local raw="$1"
+    local clean=""
+    local token
+    local -a tokens=()
+    raw="${raw// /,}"
+    IFS=',' read -ra tokens <<< "$raw"
+    for token in "${tokens[@]}"; do
+        [ -z "$token" ] && continue
+        if ! validate_ipv4 "$token"; then
+            echo -e "${RED}❌ Invalid IPv4 address supplied: '$token'${NC}" >&2
+            exit 1
+        fi
+        clean="${clean:+${clean},}${token}"
+    done
+    if [ -z "$clean" ]; then
+        echo -e "${RED}❌ At least one valid AdGuard server IP is required.${NC}" >&2
+        exit 1
+    fi
+    printf "%s" "$clean"
+}
+
+ADGUARD_IPS=$(normalize_ip_list "$ADGUARD_IPS_RAW")
 
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     echo -e "${CYAN}🔒 Elevating privileges via sudo for installation...${NC}"
@@ -63,15 +108,13 @@ if command -v iptables >/dev/null 2>&1; then
 fi
 
 install -d -m 0755 -o root -g root "$INSTALL_DIR" "$STATE_DIR" "$BACKUP_DIR" "$RUN_DIR"
-printf "%s\n" "$ADGUARD_IP" > "$SERVER_IP_FILE"
+printf "%s\n" "$ADGUARD_IPS" > "$SERVER_IP_FILE"
 chmod 0644 "$SERVER_IP_FILE"
 
 # ------------------------------------------------------------------------------
 # 1. SNAPSHOT ORIGINAL RESOLVER & DNS MANAGER STATE (NON-DESTRUCTIVE)
 # ------------------------------------------------------------------------------
 snapshot_original_resolver() {
-    # Only record the initial snapshot once so re-running the installer never
-    # overwrites the true original system state.
     if [ -f "$BACKUP_DIR/snapshot_complete" ]; then
         echo -e "${GREEN}✓ Original DNS resolver backup already preserved in $BACKUP_DIR${NC}"
         return 0
@@ -113,8 +156,52 @@ snapshot_original_resolver() {
 }
 
 # ------------------------------------------------------------------------------
-# 2. INSTALL TAILSCALE SAFELY ACROSS DISTROS
+# 2. INSTALL TAILSCALE SAFELY ACROSS DISTROS (WITH ARCH CUSTOM-REPO RECOVERY)
 # ------------------------------------------------------------------------------
+install_tailscale_arch() {
+    if pacman -S --needed --noconfirm tailscale; then
+        return 0
+    fi
+
+    echo -e "${YELLOW}⚠️ Local pacman DB outdated or failed; trying database sync (-Sy)...${NC}"
+    if pacman -Sy --needed --noconfirm tailscale; then
+        return 0
+    fi
+
+    echo -e "${YELLOW}⚠️ pacman failed (likely a broken custom third-party repo in /etc/pacman.conf).${NC}"
+    echo -e "${CYAN}🛡️ Retrying installation using an isolated official Arch repo config...${NC}"
+
+    if [ -f /etc/pacman.d/mirrorlist ]; then
+        local tmp_pac
+        umask 077
+        tmp_pac=$(mktemp /tmp/sathwik-pacman.XXXXXXXXXX)
+        cat << 'EOF_PAC' > "$tmp_pac"
+[options]
+HoldPkg     = pacman glibc
+Architecture = auto
+CheckSpace
+SigLevel    = Required DatabaseOptional
+LocalFileSigLevel = Optional
+
+[core]
+Include = /etc/pacman.d/mirrorlist
+
+[extra]
+Include = /etc/pacman.d/mirrorlist
+EOF_PAC
+        if pacman --config "$tmp_pac" -Sy --needed --noconfirm tailscale; then
+            rm -f "$tmp_pac"
+            echo -e "${YELLOW}ℹ️ Tailscale installed via isolated official repos. Inspect /etc/pacman.conf for stale custom repos.${NC}"
+            return 0
+        fi
+        rm -f "$tmp_pac"
+    fi
+
+    echo -e "${RED}❌ Could not install Tailscale via pacman.${NC}"
+    echo -e "${YELLOW}   Check broken custom repos in /etc/pacman.conf or install Tailscale manually, then re-run.${NC}"
+    return 1
+}
+
 install_tailscale_if_needed() {
     if command -v tailscale >/dev/null 2>&1 && command -v tailscaled >/dev/null 2>&1; then
         echo -e "${GREEN}✓ Tailscale is installed ($(tailscale version | head -n 1))${NC}"
@@ -131,7 +218,7 @@ install_tailscale_if_needed() {
 
     case "$distro_id" in
         arch|manjaro|endeavouros|cachyos|garuda)
-            pacman -S --needed --noconfirm tailscale
+            install_tailscale_arch
             ;;
         ubuntu|debian|linuxmint|pop)
             curl -fsSL https://tailscale.com/install.sh | sh
@@ -150,31 +237,211 @@ install_tailscale_if_needed() {
 }
 
 # ------------------------------------------------------------------------------
-# 3. WRITE THE HARDENED BACKGROUND DAEMON (sathwik-dnsd)
+# 3. WRITE UNIFIED PYTHON RFC 1035 PROBER (/usr/local/lib/sathwik-mesh/dns_probe.py)
 # ------------------------------------------------------------------------------
-cat << 'EOF_DAEMON' > "$DAEMON_BIN"
-#!/usr/bin/env bash
-# ==============================================================================
-# SATHWIK-DNSD: HARDENED ADAPTIVE DNS FAILOVER DAEMON
-# - Full RFC 1035 DNS packet validation (TXID, QR=1, RCODE=0, ANCOUNT>=1, valid IP)
-# - Zero-fork steady-state loop via persistent Python 3 verifier coprocess
-#   (with pure Bash + dd/od wire-format parser fallback if Python is absent)
-# - Desktop notifications on state changes & fault conditions
-# ==============================================================================
+cat << 'EOF_PROBE_PY' > "$PROBE_PY"
+#!/usr/bin/env python3
+"""
+MESHGUARD RFC 1035 DNS Wire-Format Validator & Tailscale Helper.
+Supports:
+  --daemon                     Persistent coprocess worker on stdin/stdout
+  --once <ips_csv> [t] [r]     Single-shot check for CLI / synchronous switches
+  --magicdns                   Safely emit local tailnet MagicDNS suffix
+"""
 
-set -uo pipefail
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+
+def build_query(txid: int, domain: str = "example.com") -> bytes:
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in domain.split(".")) + b"\x00"
+    return header + qname + struct.pack("!HH", 1, 1)
+
+
+def skip_name(buf: bytes, offset: int) -> int:
+    length = len(buf)
+    jumps = 0
+    while offset < length:
+        label_len = buf[offset]
+        if label_len == 0:
+            return offset + 1
+        if (label_len & 0xC0) == 0xC0:
+            return offset + 2 if offset + 2 <= length else -1
+        offset += 1 + label_len
+        jumps += 1
+        if jumps > 64:
+            return -1
+    return -1
+
+
+def validate_response(data: bytes, expected_txid: int):
+    if len(data) < 12:
+        return False, 0, "SHORT_HEADER"
+    txid, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", data[:12])
+    if txid != expected_txid:
+        return False, 0, "TXID_MISMATCH"
+    qr = (flags >> 15) & 1
+    opcode = (flags >> 11) & 0x0F
+    rcode = flags & 0x0F
+    if qr != 1 or opcode != 0:
+        return False, ancount, "INVALID_FLAGS"
+    if rcode != 0:
+        return False, ancount, f"RCODE_{rcode}"
+    if qdcount < 1 or ancount < 1:
+        return False, ancount, "NO_ANSWERS"
+
+    offset = 12
+    for _ in range(qdcount):
+        offset = skip_name(data, offset)
+        if offset < 0 or offset + 4 > len(data):
+            return False, ancount, "BAD_QUESTION"
+        offset += 4
+
+    valid_ipv4 = False
+    for _ in range(ancount):
+        offset = skip_name(data, offset)
+        if offset < 0 or offset + 10 > len(data):
+            return False, ancount, "BAD_ANSWER_HDR"
+        rtype, rclass, _, rdlen = struct.unpack("!HHIH", data[offset:offset + 10])
+        offset += 10
+        if offset + rdlen > len(data):
+            return False, ancount, "TRUNCATED_RDATA"
+        if rtype == 1 and rclass == 1 and rdlen == 4:
+            if data[offset:offset + 4] != b"\x00\x00\x00\x00":
+                valid_ipv4 = True
+        offset += rdlen
+
+    if not valid_ipv4:
+        return False, ancount, "NO_VALID_A_RECORD"
+    return True, ancount, "NOERROR"
+
+
+def probe_single_ip(target_ip: str, timeout_s: float = 2.0, retries: int = 2):
+    last_reason = "TimeoutError"
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        cur_timeout = timeout_s if attempt == 0 else max(1.2, timeout_s * 0.8)
+        txid = int.from_bytes(os.urandom(2), "big")
+        pkt = build_query(txid, "example.com")
+        t0 = time.monotonic()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(cur_timeout)
+        try:
+            sock.sendto(pkt, (target_ip, 53))
+            data, _ = sock.recvfrom(512)
+            ms = int((time.monotonic() - t0) * 1000)
+            ok, ancount, reason = validate_response(data, txid)
+            if ok:
+                return True, ms, ancount, reason
+            last_reason = reason
+            # Logical DNS error (e.g. RCODE_2) doesn't benefit from instant retry unless transient
+        except Exception as e:
+            last_reason = type(e).__name__
+        finally:
+            sock.close()
+
+        if attempt + 1 < attempts:
+            time.sleep(0.15)
+
+    return False, 0, 0, last_reason
+
+
+def probe_targets(ips_csv: str, timeout_s: float = 2.0, retries: int = 2):
+    ips = [ip.strip() for ip in ips_csv.split(",") if ip.strip()]
+    if not ips:
+        return False, "0.0.0.0", 0, 0, "NO_TARGET_IP"
+
+    last_ip = ips[0]
+    last_reason = "TimeoutError"
+    for ip in ips:
+        last_ip = ip
+        ok, ms, ancount, reason = probe_single_ip(ip, timeout_s, retries)
+        if ok:
+            return True, ip, ms, ancount, reason
+        last_reason = reason
+    return False, last_ip, 0, 0, last_reason
+
+
+def get_magicdns_suffix():
+    try:
+        out = subprocess.check_output(
+            ["tailscale", "status", "--json"],
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+        data = json.loads(out.decode("utf-8", errors="replace"))
+        suffix = data.get("MagicDNSSuffix") or data.get("CurrentTailnet", {}).get("MagicDNSSuffix") or ""
+        suffix = suffix.strip().strip(".").lower()
+        if suffix and re.fullmatch(r"[a-z0-9.-]+", suffix):
+            print(suffix)
+    except Exception:
+        pass
+
+
+def run_daemon():
+    for line in sys.stdin:
+        parts = line.strip().split()
+        if not parts:
+            continue
+        ips_csv = parts[0]
+        timeout_s = float(parts[1]) if len(parts) > 1 else 2.0
+        retries = int(parts[2]) if len(parts) > 2 else 2
+        ok, ip, ms, _, reason = probe_targets(ips_csv, timeout_s, retries)
+        if ok:
+            print(f"OK {ip} {ms} {reason}", flush=True)
+        else:
+            print(f"FAIL {ip} 0 {reason}", flush=True)
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else "--once"
+    if mode == "--daemon":
+        run_daemon()
+    elif mode == "--magicdns":
+        get_magicdns_suffix()
+    elif mode == "--once":
+        ips_arg = sys.argv[2] if len(sys.argv) > 2 else "100.102.245.39"
+        t_arg = float(sys.argv[3]) if len(sys.argv) > 3 else 2.0
+        r_arg = int(sys.argv[4]) if len(sys.argv) > 4 else 2
+        ok, ip, ms, an, reason = probe_targets(ips_arg, t_arg, r_arg)
+        if ok:
+            print(f"ONLINE ({ms} ms via {ip}, {reason}, {an} Answer RR)")
+            sys.exit(0)
+        else:
+            print(f"OFFLINE ({reason} via {ip})")
+            sys.exit(1)
+    else:
+        sys.exit(2)
+EOF_PROBE_PY
+chmod 0755 "$PROBE_PY"
+
+# ------------------------------------------------------------------------------
+# 4. WRITE SHARED MESH LIBRARY (/usr/local/lib/sathwik-mesh/common.sh)
+# ------------------------------------------------------------------------------
+cat << 'EOF_COMMON' > "$COMMON_LIB"
+#!/usr/bin/env bash
+# Shared MESHGUARD configuration & atomic resolver library
+# Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 STATE_DIR="/var/lib/sathwik-mesh"
 SERVER_IP_FILE="$STATE_DIR/server_ip"
-if [ -f "$SERVER_IP_FILE" ]; then
-    ADGUARD_IP=$(head -n 1 "$SERVER_IP_FILE" 2>/dev/null || echo "100.102.245.39")
-else
-    ADGUARD_IP="${SATHWIK_ADGUARD_IP:-100.102.245.39}"
-fi
-RUN_DIR="/run/sathwik-mesh"
-install -d -m 0755 -o root -g root "$RUN_DIR" 2>/dev/null || mkdir -p "$RUN_DIR" 2>/dev/null || true
 MODE_FILE="$STATE_DIR/mode"
+BACKUP_DIR="$STATE_DIR/resolver-backup"
+INSTALL_DIR="/usr/local/lib/sathwik-mesh"
+PROBE_PY="$INSTALL_DIR/dns_probe.py"
+NM_CONF_FILE="/etc/NetworkManager/conf.d/99-sathwik-dns.conf"
+SERVICE_NAME="sathwik-dnsd.service"
+
+RUN_DIR="/run/sathwik-mesh"
 ACTIVE_ROUTE_FILE="$RUN_DIR/active_route"
+ACTIVE_SERVER_FILE="$RUN_DIR/active_server"
 LAST_STATUS_FILE="$RUN_DIR/last_probe_status"
 FIFO_FILE="$RUN_DIR/control.fifo"
 RESOLV_FILE="/etc/resolv.conf"
@@ -182,271 +449,49 @@ RESOLV_FILE="/etc/resolv.conf"
 NM_RESOLV="/run/NetworkManager/resolv.conf"
 SYSTEMD_RESOLV="/run/systemd/resolve/resolv.conf"
 
-HEARTBEAT_INTERVAL=3
-BURST_COUNT=3
-
+# shellcheck disable=SC2034
 ADGUARD_TAG="# SATHWIK-MESH:ADGUARD-STRICT"
+# shellcheck disable=SC2034
 FALLBACK_TAG="# SATHWIK-MESH:NATURAL-FALLBACK"
+# shellcheck disable=SC2034
 FORCED_ON_TAG="# SATHWIK-MESH:FORCED-ON"
+# shellcheck disable=SC2034
 FORCED_OFF_TAG="# SATHWIK-MESH:FORCED-OFF"
 
-install -d -m 0755 -o root -g root "$STATE_DIR" "$RUN_DIR"
-if [ ! -f "$MODE_FILE" ]; then
-    printf "auto\n" > "$MODE_FILE"
-    chmod 0644 "$MODE_FILE"
-fi
-
-rm -f "$FIFO_FILE"
-mkfifo -m 0600 "$FIFO_FILE"
-exec 8<>"$FIFO_FILE"
-
-cleanup() {
-    exec 8<&- 8>&- 2>/dev/null || true
-    if [ -n "${COPROC_PID:-}" ]; then
-        kill "$COPROC_PID" 2>/dev/null || true
-    fi
-    rm -f "$FIFO_FILE"
-    exit 0
-}
-trap cleanup EXIT INT TERM
-
-# Send desktop notification to active GUI user (if notify-send is available)
-notify_desktop_users() {
-    local urgency="$1"
-    local title="$2"
-    local body="$3"
-
-    command -v notify-send >/dev/null 2>&1 || return 0
-
-    local runtime_dir uid user_name
-    for runtime_dir in /run/user/[0-9]*; do
-        [ -d "$runtime_dir" ] || continue
-        uid="${runtime_dir##*/}"
-        user_name=$(id -nu "$uid" 2>/dev/null || true)
-        [ -n "$user_name" ] || continue
-
-        sudo -u "$user_name" \
-            DISPLAY="${DISPLAY:-:0}" \
-            WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
-            DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
-            notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
-    done
-}
-
-# Start persistent single-process Python 3 RFC 1035 DNS Validator Coprocess
-# (Spawns ONCE at daemon boot; zero subprocess forks during loop checks)
-USE_PY_COPROC=0
-if command -v python3 >/dev/null 2>&1; then
-    coproc DNS_WORKER {
-        exec python3 -u -c '
-import os, socket, struct, sys, time
-
-def build_query(txid, domain="example.com"):
-    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
-    qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in domain.split(".")) + b"\x00"
-    return header + qname + struct.pack("!HH", 1, 1)
-
-def skip_name(buf, offset):
-    length = len(buf)
-    jumps = 0
-    while offset < length:
-        l = buf[offset]
-        if l == 0:
-            return offset + 1
-        if (l & 0xC0) == 0xC0:
-            return offset + 2
-        offset += 1 + l
-        jumps += 1
-        if jumps > 64:
-            return -1
-    return -1
-
-def validate_response(data, expected_txid):
-    if len(data) < 12:
-        return False, "SHORT_HEADER"
-    txid, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", data[:12])
-    if txid != expected_txid:
-        return False, "TXID_MISMATCH"
-    qr = (flags >> 15) & 1
-    opcode = (flags >> 11) & 0x0F
-    rcode = flags & 0x0F
-    if qr != 1 or opcode != 0:
-        return False, "INVALID_FLAGS"
-    if rcode != 0:
-        return False, f"RCODE_{rcode}"
-    if qdcount < 1 or ancount < 1:
-        return False, "NO_ANSWERS"
-
-    offset = 12
-    for _ in range(qdcount):
-        offset = skip_name(data, offset)
-        if offset < 0 or offset + 4 > len(data):
-            return False, "BAD_QUESTION"
-        offset += 4
-
-    valid_ipv4 = False
-    for _ in range(ancount):
-        offset = skip_name(data, offset)
-        if offset < 0 or offset + 10 > len(data):
-            return False, "BAD_ANSWER_HDR"
-        rtype, rclass, _, rdlen = struct.unpack("!HHIH", data[offset:offset+10])
-        offset += 10
-        if offset + rdlen > len(data):
-            return False, "TRUNCATED_RDATA"
-        if rtype == 1 and rclass == 1 and rdlen == 4:
-            ip_bytes = data[offset:offset+4]
-            if ip_bytes != b"\x00\x00\x00\x00":
-                valid_ipv4 = True
-        offset += rdlen
-
-    if not valid_ipv4:
-        return False, "NO_VALID_A_RECORD"
-    return True, "NOERROR"
-
-for line in sys.stdin:
-    parts = line.strip().split()
-    if not parts:
-        continue
-    target_ip = parts[0]
-    timeout_s = float(parts[1]) if len(parts) > 1 else 2.0
-    txid = int.from_bytes(os.urandom(2), "big")
-    pkt = build_query(txid)
-    t0 = time.monotonic()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(timeout_s)
-    try:
-        sock.sendto(pkt, (target_ip, 53))
-        data, _ = sock.recvfrom(512)
-        ms = int((time.monotonic() - t0) * 1000)
-        ok, reason = validate_response(data, txid)
-        if ok:
-            print(f"OK {ms} {reason}", flush=True)
-        else:
-            print(f"FAIL {ms} {reason}", flush=True)
-    except Exception as e:
-        print(f"FAIL 0 {type(e).__name__}", flush=True)
-    finally:
-        sock.close()
-'
-    }
-    COPROC_PID=$!
-    USE_PY_COPROC=1
-fi
-
-# Fallback full DNS wire-format validator using dd + od (if Python 3 is unavailable)
-probe_adguard_fallback() {
-    local timeout_sec="${1:-2}"
+ensure_run_dir() {
     install -d -m 0755 -o root -g root "$RUN_DIR" 2>/dev/null || mkdir -p "$RUN_DIR" 2>/dev/null || true
-    local tx_hi=$(( (RANDOM % 254) + 1 ))
-    local tx_lo=$(( (RANDOM % 254) + 1 ))
-    local tx_hex
-    printf -v tx_hex "\\\\x%02x\\\\x%02x" "$tx_hi" "$tx_lo"
-    local query="${tx_hex}\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x07example\\x03com\\x00\\x00\\x01\\x00\\x01"
+}
 
-    if ! exec 3<>"/dev/udp/${ADGUARD_IP}/53" 2>/dev/null; then
-        printf "FAIL 0 SOCKET_ERR\n" > "$LAST_STATUS_FILE"
-        return 1
-    fi
-    if ! printf "%b" "$query" >&3 2>/dev/null; then
-        exec 3<&- 3>&- 2>/dev/null || true
-        printf "FAIL 0 SEND_ERR\n" > "$LAST_STATUS_FILE"
-        return 1
-    fi
-
-    local raw_bytes
-    raw_bytes=$(timeout "$timeout_sec" dd bs=512 count=1 <&3 2>/dev/null | od -An -tu1 -v) || true
-    exec 3<&- 3>&- 2>/dev/null || true
-
-    local -a bytes=()
-    # shellcheck disable=SC2206
-    bytes=($raw_bytes)
-    local len="${#bytes[@]}"
-
-    # Minimum valid response: 12B header + 17B question + 16B answer = 45 bytes
-    if [ "$len" -lt 45 ]; then
-        printf "FAIL 0 TIMEOUT_OR_SHORT\n" > "$LAST_STATUS_FILE"
-        return 1
-    fi
-
-    # 1. Verify Transaction ID matches sent query
-    if [ "${bytes[0]}" -ne "$tx_hi" ] || [ "${bytes[1]}" -ne "$tx_lo" ]; then
-        printf "FAIL 0 TXID_MISMATCH\n" > "$LAST_STATUS_FILE"
-        return 1
-    fi
-
-    # 2. Verify QR==1 (bit 7 of byte 2) and Opcode==0 (bits 6..3 of byte 2)
-    if [ $(( bytes[2] & 128 )) -eq 0 ] || [ $(( bytes[2] & 120 )) -ne 0 ]; then
-        printf "FAIL 0 INVALID_FLAGS\n" > "$LAST_STATUS_FILE"
-        return 1
-    fi
-
-    # 3. Verify RCODE==0 (NOERROR, bits 3..0 of byte 3)
-    local rcode=$(( bytes[3] & 15 ))
-    if [ "$rcode" -ne 0 ]; then
-        printf "FAIL 0 RCODE_%s\n" "$rcode" > "$LAST_STATUS_FILE"
-        return 1
-    fi
-
-    # 4. Verify QDCOUNT==1 and ANCOUNT>=1
-    local qdcount=$(( (bytes[4] << 8) | bytes[5] ))
-    local ancount=$(( (bytes[6] << 8) | bytes[7] ))
-    if [ "$qdcount" -lt 1 ] || [ "$ancount" -lt 1 ]; then
-        printf "FAIL 0 NO_ANSWERS\n" > "$LAST_STATUS_FILE"
-        return 1
-    fi
-
-    # 5. Verify last 4 bytes of standard A-record response are not 0.0.0.0
-    local ip1="${bytes[$((len - 4))]}"
-    local ip2="${bytes[$((len - 3))]}"
-    local ip3="${bytes[$((len - 2))]}"
-    local ip4="${bytes[$((len - 1))]}"
-    if [ "$ip1" -eq 0 ] && [ "$ip2" -eq 0 ] && [ "$ip3" -eq 0 ] && [ "$ip4" -eq 0 ]; then
-        printf "FAIL 0 SINKHOLED_0_0_0_0\n" > "$LAST_STATUS_FILE"
-        return 1
-    fi
-
-    printf "OK 10 NOERROR\n" > "$LAST_STATUS_FILE"
-    chmod 0644 "$LAST_STATUS_FILE" 2>/dev/null || true
+validate_ipv4() {
+    local ip="$1"
+    local -a octets=()
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS='.' read -ra octets <<< "$ip"
+    [ "${#octets[@]}" -eq 4 ] || return 1
+    local o
+    for o in "${octets[@]}"; do
+        [ "$((10#$o))" -le 255 ] || return 1
+    done
     return 0
 }
 
-probe_adguard() {
-    local timeout_sec="${1:-2}"
-    local int_timeout="${timeout_sec%.*}"
-    int_timeout=$(( ${int_timeout:-2} + 1 ))
-    if [ "$USE_PY_COPROC" -eq 1 ] && kill -0 "$COPROC_PID" 2>/dev/null; then
-        local result=""
-        if printf "%s %s\n" "$ADGUARD_IP" "$timeout_sec" >&"${DNS_WORKER[1]}" 2>/dev/null; then
-            if IFS= read -r -t "$int_timeout" -u "${DNS_WORKER[0]}" result 2>/dev/null; then
-                install -d -m 0755 -o root -g root "$RUN_DIR" 2>/dev/null || mkdir -p "$RUN_DIR" 2>/dev/null || true
-                printf "%s\n" "$result" > "$LAST_STATUS_FILE"
-                chmod 0644 "$LAST_STATUS_FILE" 2>/dev/null || true
-                case "$result" in
-                    OK*) return 0 ;;
-                    *) return 1 ;;
-                esac
-            fi
-        fi
+load_mesh_config() {
+    local raw=""
+    if [ -f "$SERVER_IP_FILE" ]; then
+        IFS= read -r raw < "$SERVER_IP_FILE" 2>/dev/null || true
     fi
-    probe_adguard_fallback "$timeout_sec"
+    if [ -z "$raw" ]; then
+        raw="${SATHWIK_ADGUARD_IP:-100.102.245.39}"
+    fi
+    raw="${raw// /,}"
+    ADGUARD_IPS="$raw"
+    PRIMARY_ADGUARD_IP="${ADGUARD_IPS%%,*}"
 }
 
-# Two-Stage Adaptive Check:
-# Stage 1: Generous 2.5s timeout (prevents false failover during Wi-Fi sleep / DERP lag spikes)
-# Stage 2: 3 rapid verification probes (0.4s interval, 1.5s timeout) on packet loss
-verify_server_health() {
-    if probe_adguard 2.5; then
-        return 0
+get_magicdns_suffix() {
+    if [ -x "$PROBE_PY" ] && command -v python3 >/dev/null 2>&1 && command -v tailscale >/dev/null 2>&1; then
+        python3 "$PROBE_PY" --magicdns 2>/dev/null || true
     fi
-    local i=1
-    while [ "$i" -le "$BURST_COUNT" ]; do
-        IFS= read -r -t 0.4 -u 8 _ 2>/dev/null || true
-        if probe_adguard 1.5; then
-            return 0
-        fi
-        i=$((i + 1))
-    done
-    return 1
 }
 
 get_first_line() {
@@ -460,9 +505,9 @@ get_first_line() {
 atomic_write_resolv() {
     local content="$1"
     local route_name="$2"
+    local active_ip="${3:-}"
     local tmp_file
 
-    # Clear immutable bit if set by user or third-party script
     if command -v chattr >/dev/null 2>&1 && [ -e "$RESOLV_FILE" ] && [ ! -L "$RESOLV_FILE" ]; then
         chattr -i "$RESOLV_FILE" 2>/dev/null || true
     fi
@@ -476,45 +521,104 @@ atomic_write_resolv() {
     chmod 0644 "$tmp_file"
     mv -f "$tmp_file" "$RESOLV_FILE"
 
-    install -d -m 0755 -o root -g root "$RUN_DIR" 2>/dev/null || mkdir -p "$RUN_DIR" 2>/dev/null || true
+    ensure_run_dir
     printf "%s\n" "$route_name" > "$ACTIVE_ROUTE_FILE"
     chmod 0644 "$ACTIVE_ROUTE_FILE" 2>/dev/null || true
+    if [ -n "$active_ip" ]; then
+        printf "%s\n" "$active_ip" > "$ACTIVE_SERVER_FILE"
+        chmod 0644 "$ACTIVE_SERVER_FILE" 2>/dev/null || true
+    else
+        rm -f "$ACTIVE_SERVER_FILE" 2>/dev/null || true
+    fi
 }
 
 write_adguard_resolv() {
     local header_tag="$1"
     local mode_label="$2"
+    local chosen_ip="${3:-$PRIMARY_ADGUARD_IP}"
+
+    local ns_lines="nameserver ${chosen_ip}"$'\n'
+    local ip
+    local -a ips_arr=()
+    IFS=',' read -ra ips_arr <<< "$ADGUARD_IPS"
+    for ip in "${ips_arr[@]}"; do
+        [ -z "$ip" ] && continue
+        [ "$ip" = "$chosen_ip" ] && continue
+        ns_lines="${ns_lines}nameserver ${ip}"$'\n'
+    done
+
+    local suffix search_line=""
+    suffix=$(get_magicdns_suffix)
+    if [ -n "$suffix" ]; then
+        search_line="search ${suffix}"$'\n'
+    fi
+
+    # Never add public DNS (1.1.1.1 / 8.8.8.8) here — prevents AdGuard bypass leaks.
+    # timeout:2 attempts:2 accommodates mobile/Tailscale Wi-Fi radio wakeup latency.
     local content
     content=$(cat << EOF
 $header_tag
 # Managed by Sathwik Server Mesh ($mode_label)
-nameserver $ADGUARD_IP
-options timeout:1 attempts:2
+${ns_lines}${search_line}options timeout:2 attempts:2
 EOF
 )
-    atomic_write_resolv "$content" "adguard"
+    atomic_write_resolv "$content" "adguard" "$chosen_ip"
 }
 
 write_fallback_resolv() {
     local header_tag="$1"
     local mode_label="$2"
     local dhcp_lines=""
-    local src_file line
+    local has_real_ns=0
+    local src_file line skip ip
 
-    # Pull natural router DHCP DNS from NetworkManager or systemd-resolved
     for src_file in "$NM_RESOLV" "$SYSTEMD_RESOLV"; do
         if [ -f "$src_file" ]; then
+            local file_lines=""
+            local file_has_ns=0
             while IFS= read -r line; do
+                skip=0
                 case "$line" in
-                    "nameserver $ADGUARD_IP"*|"nameserver 100.100.100.100"*|"nameserver 127."*) ;;
-                    nameserver*|search*)
-                        dhcp_lines="${dhcp_lines}${line}"$'\n'
+                    "nameserver 100.100.100.100"*|"nameserver 127."*)
+                        skip=1
+                        ;;
+                    nameserver*)
+                        local -a ips_arr=()
+                        IFS=',' read -ra ips_arr <<< "$ADGUARD_IPS"
+                        for ip in "${ips_arr[@]}"; do
+                            [ -z "$ip" ] && continue
+                            case "$line" in
+                                "nameserver $ip"*) skip=1; break ;;
+                            esac
+                        done
+                        if [ "$skip" -eq 0 ]; then
+                            file_has_ns=1
+                        fi
+                        ;;
+                    search*|domain*)
+                        ;;
+                    *)
+                        skip=1
                         ;;
                 esac
+                if [ "$skip" -eq 0 ]; then
+                    file_lines="${file_lines}${line}"$'\n'
+                fi
             done < "$src_file"
-            break
+
+            if [ "$file_has_ns" -eq 1 ]; then
+                dhcp_lines="$file_lines"
+                has_real_ns=1
+                break
+            elif [ -z "$dhcp_lines" ] && [ -n "$file_lines" ]; then
+                dhcp_lines="$file_lines"
+            fi
         fi
     done
+
+    if [ "$has_real_ns" -eq 0 ] && [ -z "$dhcp_lines" ]; then
+        dhcp_lines=""
+    fi
 
     local content
     content=$(cat << EOF
@@ -525,33 +629,270 @@ nameserver 8.8.8.8
 options timeout:1 attempts:1
 EOF
 )
-    atomic_write_resolv "$content" "fallback"
+    atomic_write_resolv "$content" "fallback" ""
+}
+EOF_COMMON
+chmod 0755 "$COMMON_LIB"
+
+# ------------------------------------------------------------------------------
+# 5. WRITE THE HARDENED BACKGROUND DAEMON (/usr/local/lib/sathwik-mesh/sathwik-dnsd)
+# ------------------------------------------------------------------------------
+cat << 'EOF_DAEMON' > "$DAEMON_BIN"
+#!/usr/bin/env bash
+# ==============================================================================
+# SATHWIK-DNSD: HARDENED ADAPTIVE DNS FAILOVER DAEMON
+# - Zero-fork steady-state loop via persistent Python 3 dns_probe.py coprocess
+# - Multi-retry UDP probing + adaptive polling cadence (3s burst -> 6s steady)
+# - Anti-flap hysteresis + 180s notification cooldown (setpriv / zero-pam)
+# ==============================================================================
+
+set -uo pipefail
+
+# shellcheck disable=SC1091
+source /usr/local/lib/sathwik-mesh/common.sh
+
+ensure_run_dir
+install -d -m 0755 -o root -g root "$STATE_DIR" "$RUN_DIR"
+load_mesh_config
+
+if [ ! -f "$MODE_FILE" ]; then
+    printf "auto\n" > "$MODE_FILE"
+    chmod 0644 "$MODE_FILE"
+fi
+
+rm -f "$FIFO_FILE"
+mkfifo -m 0600 "$FIFO_FILE"
+exec 8<>"$FIFO_FILE"
+
+COPROC_PID=""
+cleanup() {
+    exec 8<&- 8>&- 2>/dev/null || true
+    if [ -n "${COPROC_PID:-}" ]; then
+        kill "$COPROC_PID" 2>/dev/null || true
+    fi
+    rm -f "$FIFO_FILE"
+    exit 0
+}
+trap cleanup EXIT INT TERM
+
+# Send desktop notification ONLY to active human GUI users (UID >= 1000)
+notify_desktop_users() {
+    local urgency="$1"
+    local title="$2"
+    local body="$3"
+
+    command -v notify-send >/dev/null 2>&1 || return 0
+
+    local runtime_dir uid gid user_name
+    for runtime_dir in /run/user/[0-9]*; do
+        [ -d "$runtime_dir" ] || continue
+        [ -S "${runtime_dir}/bus" ] || continue
+        uid="${runtime_dir##*/}"
+        [ "$uid" -ge 1000 ] 2>/dev/null || continue
+        [ "$uid" -lt 65000 ] 2>/dev/null || continue
+        user_name=$(id -nu "$uid" 2>/dev/null || true)
+        [ -n "$user_name" ] || continue
+
+        if command -v setpriv >/dev/null 2>&1; then
+            gid=$(id -g "$uid" 2>/dev/null || printf "%s" "$uid")
+            DISPLAY="${DISPLAY:-:0}" \
+            WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+            setpriv --reuid="$uid" --regid="$gid" --clear-groups \
+                notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
+        else
+            sudo -u "$user_name" \
+                DISPLAY="${DISPLAY:-:0}" \
+                WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+                notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
+        fi
+    done
 }
 
-CONSECUTIVE_RECOVERY=0
+# Start persistent single-process Python 3 DNS Validator Coprocess
+USE_PY_COPROC=0
+start_py_coproc() {
+    if command -v python3 >/dev/null 2>&1 && [ -f "$PROBE_PY" ]; then
+        coproc DNS_WORKER {
+            exec python3 -u "$PROBE_PY" --daemon
+        }
+        COPROC_PID=$!
+        USE_PY_COPROC=1
+    fi
+}
+start_py_coproc
+
+probe_single_fallback() {
+    local target_ip="$1"
+    local timeout_sec="${2:-2}"
+    local tx_hi=$(( (RANDOM % 254) + 1 ))
+    local tx_lo=$(( (RANDOM % 254) + 1 ))
+    local tx_hex
+    printf -v tx_hex "\\\\x%02x\\\\x%02x" "$tx_hi" "$tx_lo"
+    local query="${tx_hex}\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x07example\\x03com\\x00\\x00\\x01\\x00\\x01"
+
+    if ! exec 3<>"/dev/udp/${target_ip}/53" 2>/dev/null; then
+        LAST_FALLBACK_REASON="SOCKET_ERR"
+        return 1
+    fi
+    if ! printf "%b" "$query" >&3 2>/dev/null; then
+        exec 3<&- 3>&- 2>/dev/null || true
+        LAST_FALLBACK_REASON="SEND_ERR"
+        return 1
+    fi
+
+    local raw_bytes
+    raw_bytes=$(timeout "$timeout_sec" dd bs=512 count=1 <&3 2>/dev/null | od -An -tu1 -v) || true
+    exec 3<&- 3>&- 2>/dev/null || true
+
+    local -a bytes=()
+    # shellcheck disable=SC2206
+    bytes=($raw_bytes)
+    local len="${#bytes[@]}"
+
+    if [ "$len" -lt 45 ]; then
+        LAST_FALLBACK_REASON="TIMEOUT_OR_SHORT"
+        return 1
+    fi
+    if [ "${bytes[0]}" -ne "$tx_hi" ] || [ "${bytes[1]}" -ne "$tx_lo" ]; then
+        LAST_FALLBACK_REASON="TXID_MISMATCH"
+        return 1
+    fi
+    if [ $(( bytes[2] & 128 )) -eq 0 ] || [ $(( bytes[2] & 120 )) -ne 0 ]; then
+        LAST_FALLBACK_REASON="INVALID_FLAGS"
+        return 1
+    fi
+    local rcode=$(( bytes[3] & 15 ))
+    if [ "$rcode" -ne 0 ]; then
+        LAST_FALLBACK_REASON="RCODE_${rcode}"
+        return 1
+    fi
+    local qdcount=$(( (bytes[4] << 8) | bytes[5] ))
+    local ancount=$(( (bytes[6] << 8) | bytes[7] ))
+    if [ "$qdcount" -lt 1 ] || [ "$ancount" -lt 1 ]; then
+        LAST_FALLBACK_REASON="NO_ANSWERS"
+        return 1
+    fi
+    local ip1="${bytes[$((len - 4))]}"
+    local ip2="${bytes[$((len - 3))]}"
+    local ip3="${bytes[$((len - 2))]}"
+    local ip4="${bytes[$((len - 1))]}"
+    if [ "$ip1" -eq 0 ] && [ "$ip2" -eq 0 ] && [ "$ip3" -eq 0 ] && [ "$ip4" -eq 0 ]; then
+        LAST_FALLBACK_REASON="SINKHOLED_0_0_0_0"
+        return 1
+    fi
+    return 0
+}
+
+probe_adguard_fallback() {
+    local timeout_sec="${1:-2}"
+    ensure_run_dir
+    LAST_FALLBACK_REASON="TIMEOUT"
+    local ip
+    local -a ips_arr=()
+    IFS=',' read -ra ips_arr <<< "$ADGUARD_IPS"
+    for ip in "${ips_arr[@]}"; do
+        [ -z "$ip" ] && continue
+        if probe_single_fallback "$ip" "$timeout_sec"; then
+            VERIFIED_IP="$ip"
+            printf "OK %s 10 NOERROR\n" "$ip" > "$LAST_STATUS_FILE"
+            chmod 0644 "$LAST_STATUS_FILE" 2>/dev/null || true
+            return 0
+        fi
+    done
+    VERIFIED_IP=""
+    printf "FAIL %s 0 %s\n" "$PRIMARY_ADGUARD_IP" "$LAST_FALLBACK_REASON" > "$LAST_STATUS_FILE"
+    chmod 0644 "$LAST_STATUS_FILE" 2>/dev/null || true
+    return 1
+}
+
+VERIFIED_IP=""
+probe_adguard() {
+    local timeout_sec="${1:-2.0}"
+    local retries="${2:-2}"
+    local int_timeout="${timeout_sec%.*}"
+    local -a ips_arr=()
+    IFS=',' read -ra ips_arr <<< "$ADGUARD_IPS"
+    local num_ips="${#ips_arr[@]}"
+    [ "$num_ips" -lt 1 ] && num_ips=1
+    local read_budget=$(( ((${int_timeout:-2} * retries) + 1) * num_ips + 3 ))
+
+    if [ "$USE_PY_COPROC" -eq 1 ]; then
+        if ! kill -0 "$COPROC_PID" 2>/dev/null; then
+            start_py_coproc
+        fi
+        if kill -0 "$COPROC_PID" 2>/dev/null; then
+            local result=""
+            if printf "%s %s %s\n" "$ADGUARD_IPS" "$timeout_sec" "$retries" >&"${DNS_WORKER[1]}" 2>/dev/null; then
+                if IFS= read -r -t "$read_budget" -u "${DNS_WORKER[0]}" result 2>/dev/null; then
+                    ensure_run_dir
+                    local r_status="" r_ip="" r_ms="0" r_reason=""
+                    read -r r_status r_ip r_ms r_reason <<< "$result"
+                    printf "%s %s %s (%s)\n" "$r_status" "$r_ms" "$r_reason" "$r_ip" > "$LAST_STATUS_FILE"
+                    chmod 0644 "$LAST_STATUS_FILE" 2>/dev/null || true
+                    if [ "$r_status" = "OK" ]; then
+                        VERIFIED_IP="$r_ip"
+                        return 0
+                    else
+                        VERIFIED_IP=""
+                        return 1
+                    fi
+                fi
+            fi
+        fi
+    fi
+    probe_adguard_fallback "$timeout_sec"
+}
+
+# Two-stage adaptive health verification:
+# Stage 1: 2.0s UDP probe with immediate wake-on-packet retry (catches Android Wi-Fi DTIM sleep)
+# Stage 2: 2 rapid confirmatory UDP probes (1.5s, 0.35s apart) before declaring cycle failed
+verify_server_health() {
+    if probe_adguard 2.0 2; then
+        return 0
+    fi
+    local i=1
+    while [ "$i" -le 2 ]; do
+        IFS= read -r -t 0.35 -u 8 _ 2>/dev/null || true
+        if probe_adguard 1.5 1; then
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+CONSECUTIVE_HEALTHY=0
 CONSECUTIVE_FAILURE=0
 WARNED_FORCED_ON_OFFLINE=0
 LAST_NOTIF_TIME=0
+NOTIF_COOLDOWN=180
 
 while true; do
+    load_mesh_config
     CURRENT_MODE="auto"
     [ -f "$MODE_FILE" ] && IFS= read -r CURRENT_MODE < "$MODE_FILE" 2>/dev/null || true
     CURRENT_HEADER=$(get_first_line)
     CURRENT_ROUTE=""
     [ -f "$ACTIVE_ROUTE_FILE" ] && IFS= read -r CURRENT_ROUTE < "$ACTIVE_ROUTE_FILE" 2>/dev/null || true
+    CURRENT_SERVER=""
+    [ -f "$ACTIVE_SERVER_FILE" ] && IFS= read -r CURRENT_SERVER < "$ACTIVE_SERVER_FILE" 2>/dev/null || true
+
+    SLEEP_SEC=3
 
     case "$CURRENT_MODE" in
         on)
+            SLEEP_SEC=5
             if [ "$CURRENT_HEADER" != "$FORCED_ON_TAG" ] || [ "$CURRENT_ROUTE" != "adguard" ]; then
-                write_adguard_resolv "$FORCED_ON_TAG" "FORCED ON - Strict Server Routing"
-                echo "[sathwik-dnsd] 🔒 Mode FORCED ON: All DNS traffic locked to $ADGUARD_IP."
+                write_adguard_resolv "$FORCED_ON_TAG" "FORCED ON - Strict Server Routing" "$PRIMARY_ADGUARD_IP"
+                echo "[sathwik-dnsd] 🔒 Mode FORCED ON: All DNS traffic locked to $ADGUARD_IPS."
             fi
-            # Probe in background to warn user if server is unreachable while Forced ON
-            if ! probe_adguard 2; then
+            if ! probe_adguard 2.0 2; then
                 if [ "$WARNED_FORCED_ON_OFFLINE" -eq 0 ]; then
-                    echo "[sathwik-dnsd] ⚠️ WARNING: Mode is FORCED ON, but $ADGUARD_IP is unreachable! Run 'server auto' or 'server off' to restore internet."
+                    echo "[sathwik-dnsd] ⚠️ WARNING: Mode is FORCED ON, but $ADGUARD_IPS unreachable! Run 'server auto' or 'server off'."
                     notify_desktop_users "critical" "AdGuard Server Unreachable (Forced ON)" \
-                        "Server $ADGUARD_IP is offline while 'server on' is locked. Run 'server auto' to restore DNS."
+                        "Server $PRIMARY_ADGUARD_IP is offline while 'server on' is locked. Run 'server auto' to restore DNS."
                     WARNED_FORCED_ON_OFFLINE=1
                 fi
             else
@@ -559,46 +900,55 @@ while true; do
             fi
             ;;
         off)
+            SLEEP_SEC=6
             WARNED_FORCED_ON_OFFLINE=0
             if [ "$CURRENT_HEADER" != "$FORCED_OFF_TAG" ] || [ "$CURRENT_ROUTE" != "fallback" ]; then
                 write_fallback_resolv "$FORCED_OFF_TAG" "FORCED OFF - Natural DNS"
                 echo "[sathwik-dnsd] 🔓 Mode FORCED OFF: Routing via Natural / Public DNS."
             fi
-            # Still update live probe status file for unprivileged "server status"
-            probe_adguard 1 >/dev/null 2>&1 || true
+            probe_adguard 1.2 1 >/dev/null 2>&1 || true
             ;;
         *)
             WARNED_FORCED_ON_OFFLINE=0
             if verify_server_health; then
                 CONSECUTIVE_FAILURE=0
-                CONSECUTIVE_RECOVERY=$((CONSECUTIVE_RECOVERY + 1))
+                CONSECUTIVE_HEALTHY=$((CONSECUTIVE_HEALTHY + 1))
+
+                # Adaptive polling: back off to 6s once stable to reduce mobile server radio churn & log spam
+                if [ "$CONSECUTIVE_HEALTHY" -ge 4 ]; then
+                    SLEEP_SEC=6
+                fi
+
                 if [ "$CURRENT_ROUTE" != "adguard" ]; then
-                    if [ -z "$CURRENT_ROUTE" ] || [ "$CONSECUTIVE_RECOVERY" -ge 3 ]; then
-                        write_adguard_resolv "$ADGUARD_TAG" "AUTO - AdGuard Shield Active"
-                        echo "[sathwik-dnsd] 🛡️ AdGuard Server ($ADGUARD_IP) verified ONLINE (RFC 1035 NOERROR). Switched to AdGuard DNS."
-                        now=$(date +%s)
-                        if [ $((now - LAST_NOTIF_TIME)) -ge 45 ]; then
+                    if [ -z "$CURRENT_ROUTE" ] || [ "$CONSECUTIVE_HEALTHY" -ge 2 ]; then
+                        write_adguard_resolv "$ADGUARD_TAG" "AUTO - AdGuard Shield Active" "$VERIFIED_IP"
+                        echo "[sathwik-dnsd] 🛡️ AdGuard Server ($VERIFIED_IP) verified ONLINE (RFC 1035 NOERROR). Switched to AdGuard DNS."
+                        printf -v now '%(%s)T' -1
+                        if [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]; then
                             notify_desktop_users "normal" "AdGuard Shield Active" \
-                                "Connected to $ADGUARD_IP. All DNS queries are now filtered."
+                                "Connected to $VERIFIED_IP. All DNS queries are now filtered."
                             LAST_NOTIF_TIME=$now
                         fi
                     fi
-                elif [ "$CURRENT_HEADER" != "$ADGUARD_TAG" ]; then
-                    write_adguard_resolv "$ADGUARD_TAG" "AUTO - AdGuard Shield Active"
+                elif [ "$CURRENT_HEADER" != "$ADGUARD_TAG" ] || { [ -n "$CURRENT_SERVER" ] && [ "$CURRENT_SERVER" != "$VERIFIED_IP" ]; }; then
+                    write_adguard_resolv "$ADGUARD_TAG" "AUTO - AdGuard Shield Active" "$VERIFIED_IP"
+                    echo "[sathwik-dnsd] 🔄 Switched active AdGuard endpoint to $VERIFIED_IP."
                 fi
             else
-                CONSECUTIVE_RECOVERY=0
+                CONSECUTIVE_HEALTHY=0
                 CONSECUTIVE_FAILURE=$((CONSECUTIVE_FAILURE + 1))
+                SLEEP_SEC=4
+
                 if [ "$CURRENT_ROUTE" != "fallback" ]; then
                     if [ "$CONSECUTIVE_FAILURE" -ge 2 ]; then
                         local_reason=""
                         [ -f "$LAST_STATUS_FILE" ] && IFS= read -r local_reason < "$LAST_STATUS_FILE" 2>/dev/null || true
                         write_fallback_resolv "$FALLBACK_TAG" "AUTO - Server Offline Natural Fallback"
-                        echo "[sathwik-dnsd] ⚡ AdGuard Server ($ADGUARD_IP) unreachable ($local_reason). Switched to Natural Fallback DNS."
-                        now=$(date +%s)
-                        if [ $((now - LAST_NOTIF_TIME)) -ge 45 ]; then
+                        echo "[sathwik-dnsd] ⚡ AdGuard ($ADGUARD_IPS) unreachable ($local_reason). Switched to Natural Fallback DNS."
+                        printf -v now '%(%s)T' -1
+                        if [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]; then
                             notify_desktop_users "normal" "Switched to Natural Fallback DNS" \
-                                "AdGuard server ($ADGUARD_IP) is offline. Internet remains active via fallback DNS."
+                                "AdGuard server is offline. Internet remains active via fallback DNS."
                             LAST_NOTIF_TIME=$now
                         fi
                     fi
@@ -609,42 +959,29 @@ while true; do
             ;;
     esac
 
-    IFS= read -r -t "$HEARTBEAT_INTERVAL" -u 8 _ 2>/dev/null || true
+    IFS= read -r -t "$SLEEP_SEC" -u 8 _ 2>/dev/null || true
 done
 EOF_DAEMON
-
 chmod 0755 "$DAEMON_BIN"
 
 # ------------------------------------------------------------------------------
-# 4. WRITE THE GLOBAL CLI CONTROLLER (/usr/local/bin/server)
+# 6. WRITE THE GLOBAL CLI CONTROLLER (/usr/local/bin/server)
 # ------------------------------------------------------------------------------
 cat << 'EOF_CLI' > "$CLI_BIN"
 #!/usr/bin/env bash
 # ==============================================================================
-# SATHWIK MESH CLI CONTROLLER ("server on", "server off", "server auto")
-# - "server status" runs unprivileged (no root needed)
-# - State-changing commands authenticate via standard sudo (no NOPASSWD risk)
+# SATHWIK MESH CLI CONTROLLER ("server on | off | auto | status | ip | logs | login")
+# - "server status" and "server logs" work cleanly unprivileged
+# - State changes escalate cleanly preserving ALL arguments
 # ==============================================================================
 
 set -euo pipefail
 
-STATE_DIR="/var/lib/sathwik-mesh"
-SERVER_IP_FILE="$STATE_DIR/server_ip"
-if [ -f "$SERVER_IP_FILE" ]; then
-    ADGUARD_IP=$(head -n 1 "$SERVER_IP_FILE" 2>/dev/null || echo "100.102.245.39")
-else
-    ADGUARD_IP="${SATHWIK_ADGUARD_IP:-100.102.245.39}"
-fi
-BACKUP_DIR="$STATE_DIR/resolver-backup"
-RUN_DIR="/run/sathwik-mesh"
-install -d -m 0755 -o root -g root "$RUN_DIR" 2>/dev/null || mkdir -p "$RUN_DIR" 2>/dev/null || true
-MODE_FILE="$STATE_DIR/mode"
-ACTIVE_ROUTE_FILE="$RUN_DIR/active_route"
-LAST_STATUS_FILE="$RUN_DIR/last_probe_status"
-FIFO_FILE="$RUN_DIR/control.fifo"
-SERVICE_NAME="sathwik-dnsd.service"
-NM_CONF_FILE="/etc/NetworkManager/conf.d/99-sathwik-dns.conf"
-INSTALL_DIR="/usr/local/lib/sathwik-mesh"
+# shellcheck disable=SC1091
+source /usr/local/lib/sathwik-mesh/common.sh
+
+ensure_run_dir
+load_mesh_config
 
 GREEN='\033[0;32m'
 CYAN='\033[0;36m'
@@ -657,7 +994,7 @@ CMD="${1:-status}"
 
 require_root_for_action() {
     if [ "${EUID:-$(id -u)}" -ne 0 ]; then
-        exec sudo -- "$0" "$CMD"
+        exec sudo -- "$0" "$@"
     fi
 }
 
@@ -678,39 +1015,17 @@ open_browser_portal() {
     fi
 }
 
-# Live RFC 1035 DNS check (used by status display)
 live_dns_verify() {
-    if command -v python3 >/dev/null 2>&1; then
-        python3 - "$ADGUARD_IP" << 'EOF_PY'
-import os, socket, struct, sys, time
-ip = sys.argv[1]
-txid = int.from_bytes(os.urandom(2), "big")
-pkt = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + b"\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
-t0 = time.monotonic()
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.settimeout(1.2)
-try:
-    s.sendto(pkt, (ip, 53))
-    data, _ = s.recvfrom(512)
-    ms = int((time.monotonic() - t0) * 1000)
-    if len(data) >= 45:
-        rx_id, flags, qd, an, _, _ = struct.unpack("!HHHHHH", data[:12])
-        qr = (flags >> 15) & 1
-        rcode = flags & 0x0F
-        if rx_id == txid and qr == 1 and rcode == 0 and qd >= 1 and an >= 1 and data[-4:] != b"\x00\x00\x00\x00":
-            print(f"ONLINE ({ms} ms, NOERROR, {an} Answer RR)")
-            sys.exit(0)
-        print(f"INVALID_DNS (RCODE={rcode}, ANCOUNT={an})")
-        sys.exit(1)
-except Exception as e:
-    print(f"OFFLINE ({type(e).__name__})")
-    sys.exit(1)
-finally:
-    s.close()
-EOF_PY
+    if command -v python3 >/dev/null 2>&1 && [ -f "$PROBE_PY" ]; then
+        python3 "$PROBE_PY" --once "$ADGUARD_IPS" 2.0 2
         return $?
     fi
     return 1
+}
+
+_TS_LOGIN_LOG=""
+cleanup_ts_log() {
+    rm -f -- "${_TS_LOGIN_LOG:-}" 2>/dev/null || true
 }
 
 ensure_tailscale_authenticated() {
@@ -721,22 +1036,21 @@ ensure_tailscale_authenticated() {
 
     if [ -z "$ts_ip" ]; then
         echo -e "${YELLOW}⚠️ Tailscale is logged out. Starting interactive browser login...${NC}"
-        install -d -m 0755 -o root -g root "$RUN_DIR"
+        ensure_run_dir
         umask 077
-        local tmp_log
-        tmp_log=$(mktemp "$RUN_DIR/ts_login.XXXXXXXXXX")
-        trap 'rm -f -- "${tmp_log:-}"' EXIT INT TERM
+        _TS_LOGIN_LOG=$(mktemp "$RUN_DIR/ts_login.XXXXXXXXXX")
+        trap cleanup_ts_log EXIT INT TERM
 
-        tailscale up --accept-dns=false --qr >"$tmp_log" 2>&1 &
+        tailscale up --accept-dns=false --qr >"$_TS_LOGIN_LOG" 2>&1 &
         local pid=$!
         local opened=0
 
         while kill -0 "$pid" 2>/dev/null; do
-            if [ "$opened" -eq 0 ] && [ -f "$tmp_log" ]; then
+            if [ "$opened" -eq 0 ] && [ -f "$_TS_LOGIN_LOG" ]; then
                 local url
-                url=$(grep -Eo 'https://login\.tailscale\.com/a/[a-zA-Z0-9]+' "$tmp_log" | head -n 1 || true)
+                url=$(grep -Eo 'https://login\.tailscale\.com/a/[a-zA-Z0-9]+' "$_TS_LOGIN_LOG" | head -n 1 || true)
                 if [ -n "$url" ]; then
-                    cat "$tmp_log"
+                    cat "$_TS_LOGIN_LOG"
                     open_browser_portal "$url"
                     echo -e "${YELLOW}⏳ Waiting for you to complete login in the browser...${NC}"
                     opened=1
@@ -745,7 +1059,7 @@ ensure_tailscale_authenticated() {
             sleep 1
         done
         wait "$pid" || true
-        rm -f -- "$tmp_log"
+        cleanup_ts_log
         trap - EXIT INT TERM
     else
         tailscale set --accept-dns=false 2>/dev/null || tailscale up --accept-dns=false >/dev/null 2>&1 || true
@@ -757,75 +1071,19 @@ ensure_tailscale_authenticated() {
         return 1
     fi
 
-    # Check if 100.102.245.39 is present in the user's Tailscale mesh
-    if tailscale status 2>/dev/null | grep -qF "$ADGUARD_IP"; then
-        echo -e "${GREEN}✓ Mesh Verified: AdBlock Server ($ADGUARD_IP) is present in your Tailscale mesh.${NC}"
-    else
-        echo -e "${YELLOW}⚠️ Warning: Server ($ADGUARD_IP) is NOT visible in your Tailscale mesh peers!${NC}"
-        echo -e "${YELLOW}   Ask Sathwik to share the $ADGUARD_IP node with your Tailscale account.${NC}"
-    fi
-}
-
-atomic_write_resolv() {
-    local content="$1"
-    local route_name="$2"
-    local tmp_file
-    if command -v chattr >/dev/null 2>&1 && [ -e /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
-        chattr -i /etc/resolv.conf 2>/dev/null || true
-    fi
-    [ -L /etc/resolv.conf ] && rm -f /etc/resolv.conf
-    umask 077
-    tmp_file=$(mktemp "/etc/.resolv.tmp.XXXXXXXXXX")
-    printf "%s\n" "$content" > "$tmp_file"
-    chmod 0644 "$tmp_file"
-    mv -f "$tmp_file" /etc/resolv.conf
-    install -d -m 0755 -o root -g root "$RUN_DIR" 2>/dev/null || mkdir -p "$RUN_DIR" 2>/dev/null || true
-    printf "%s\n" "$route_name" > "$ACTIVE_ROUTE_FILE"
-    chmod 0644 "$ACTIVE_ROUTE_FILE" 2>/dev/null || true
-}
-
-write_adguard_resolv() {
-    local header_tag="$1"
-    local mode_label="$2"
-    local content
-    content=$(cat << EOF
-$header_tag
-# Managed by Sathwik Server Mesh ($mode_label)
-nameserver $ADGUARD_IP
-options timeout:1 attempts:2
-EOF
-)
-    atomic_write_resolv "$content" "adguard"
-}
-
-write_fallback_resolv() {
-    local header_tag="$1"
-    local mode_label="$2"
-    local dhcp_lines=""
-    local src_file line
-    for src_file in "/run/NetworkManager/resolv.conf" "/run/systemd/resolve/resolv.conf"; do
-        if [ -f "$src_file" ]; then
-            while IFS= read -r line; do
-                case "$line" in
-                    "nameserver $ADGUARD_IP"*|"nameserver 100.100.100.100"*|"nameserver 127."*) ;;
-                    nameserver*|search*|domain*)
-                        dhcp_lines="${dhcp_lines}${line}"$'\n'
-                        ;;
-                esac
-            done < "$src_file"
-            break
+    local ts_status_out ip
+    local -a ips_arr=()
+    ts_status_out=$(tailscale status 2>/dev/null || true)
+    IFS=',' read -ra ips_arr <<< "$ADGUARD_IPS"
+    for ip in "${ips_arr[@]}"; do
+        [ -z "$ip" ] && continue
+        if printf "%s\n" "$ts_status_out" | grep -qE "(^|[[:space:]])${ip//./\\.}([[:space:]]|$)"; then
+            echo -e "${GREEN}✓ Mesh Verified: AdBlock Server ($ip) is present in your Tailscale mesh.${NC}"
+        else
+            echo -e "${YELLOW}⚠️ Warning: Server ($ip) is NOT visible in your Tailscale mesh peers!${NC}"
+            echo -e "${YELLOW}   Share the $ip node with your Tailscale account or run 'server ip <ip>'.${NC}"
         fi
     done
-    local content
-    content=$(cat << EOF
-$header_tag
-# Managed by Sathwik Server Mesh ($mode_label)
-${dhcp_lines}nameserver 1.1.1.1
-nameserver 8.8.8.8
-options timeout:1 attempts:1
-EOF
-)
-    atomic_write_resolv "$content" "fallback"
 }
 
 signal_daemon() {
@@ -842,16 +1100,18 @@ set_mode() {
     chmod 0644 "$MODE_FILE"
     case "$target_mode" in
         on)
-            write_adguard_resolv "# SATHWIK-MESH:FORCED-ON" "FORCED ON - Strict Server Routing"
+            write_adguard_resolv "$FORCED_ON_TAG" "FORCED ON - Strict Server Routing" "$PRIMARY_ADGUARD_IP"
             ;;
         off)
-            write_fallback_resolv "# SATHWIK-MESH:FORCED-OFF" "FORCED OFF - Natural DNS"
+            write_fallback_resolv "$FORCED_OFF_TAG" "FORCED OFF - Natural DNS"
             ;;
         auto)
-            if live_dns_verify >/dev/null 2>&1; then
-                write_adguard_resolv "# SATHWIK-MESH:ADGUARD-STRICT" "AUTO - AdGuard Shield Active"
+            local probe_res chosen_ip
+            if probe_res=$(live_dns_verify 2>/dev/null); then
+                chosen_ip=$(printf "%s" "$probe_res" | sed -n 's/.*via \([0-9.]*\),.*/\1/p')
+                write_adguard_resolv "$ADGUARD_TAG" "AUTO - AdGuard Shield Active" "${chosen_ip:-$PRIMARY_ADGUARD_IP}"
             else
-                write_fallback_resolv "# SATHWIK-MESH:NATURAL-FALLBACK" "AUTO - Server Offline Natural Fallback"
+                write_fallback_resolv "$FALLBACK_TAG" "AUTO - Server Offline Natural Fallback"
             fi
             ;;
     esac
@@ -862,8 +1122,8 @@ restore_original_resolver() {
     echo -e "${CYAN}🔄 Restoring original system DNS configuration...${NC}"
     rm -f "$NM_CONF_FILE"
 
-    if command -v chattr >/dev/null 2>&1 && [ -e /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
-        chattr -i /etc/resolv.conf 2>/dev/null || true
+    if command -v chattr >/dev/null 2>&1 && [ -e "$RESOLV_FILE" ] && [ ! -L "$RESOLV_FILE" ]; then
+        chattr -i "$RESOLV_FILE" 2>/dev/null || true
     fi
 
     local orig_type="none"
@@ -873,16 +1133,16 @@ restore_original_resolver() {
         local target=""
         IFS= read -r target < "$BACKUP_DIR/symlink_target" 2>/dev/null || true
         if [ -n "$target" ]; then
-            rm -f /etc/resolv.conf
-            ln -snf "$target" /etc/resolv.conf
+            rm -f "$RESOLV_FILE"
+            ln -snf "$target" "$RESOLV_FILE"
             echo -e "${GREEN}✓ Restored original symlink: /etc/resolv.conf -> $target${NC}"
         fi
     elif [ "$orig_type" = "file" ] && [ -f "$BACKUP_DIR/resolv.conf.orig" ]; then
-        rm -f /etc/resolv.conf
-        cp -pf "$BACKUP_DIR/resolv.conf.orig" /etc/resolv.conf
+        rm -f "$RESOLV_FILE"
+        cp -pf "$BACKUP_DIR/resolv.conf.orig" "$RESOLV_FILE"
         echo -e "${GREEN}✓ Restored original /etc/resolv.conf file.${NC}"
-    elif [ -f "/run/NetworkManager/resolv.conf" ]; then
-        cp -f /run/NetworkManager/resolv.conf /etc/resolv.conf
+    elif [ -f "$NM_RESOLV" ]; then
+        cp -f "$NM_RESOLV" "$RESOLV_FILE"
     fi
 
     if [ -f "$BACKUP_DIR/systemd_resolved_state" ] && grep -q "^active$" "$BACKUP_DIR/systemd_resolved_state"; then
@@ -896,45 +1156,64 @@ restore_original_resolver() {
 show_status() {
     local mode="auto"
     local route="unknown"
+    local active_srv="$PRIMARY_ADGUARD_IP"
     local last_probe="unknown"
     [ -f "$MODE_FILE" ] && IFS= read -r mode < "$MODE_FILE" 2>/dev/null || true
     [ -f "$ACTIVE_ROUTE_FILE" ] && IFS= read -r route < "$ACTIVE_ROUTE_FILE" 2>/dev/null || true
+    [ -f "$ACTIVE_SERVER_FILE" ] && IFS= read -r active_srv < "$ACTIVE_SERVER_FILE" 2>/dev/null || true
     [ -f "$LAST_STATUS_FILE" ] && IFS= read -r last_probe < "$LAST_STATUS_FILE" 2>/dev/null || true
 
-    if [ "$route" = "unknown" ] && [ -f /etc/resolv.conf ]; then
+    if [ "$route" = "unknown" ] && [ -f "$RESOLV_FILE" ]; then
         local first_line
-        IFS= read -r first_line < /etc/resolv.conf 2>/dev/null || true
+        IFS= read -r first_line < "$RESOLV_FILE" 2>/dev/null || true
         case "$first_line" in
             *"ADGUARD-STRICT"*|*"FORCED-ON"*) route="adguard" ;;
             *"NATURAL-FALLBACK"*|*"FORCED-OFF"*) route="fallback" ;;
         esac
     fi
 
-    local ts_ip
+    local svc_state="inactive"
+    svc_state=$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo "inactive")
+
+    local ts_ip ts_status_out=""
     ts_ip=$(tailscale ip -4 2>/dev/null || echo "")
 
     echo -e "\n${BOLD}================ SATHWIK SERVER MESH ================${NC}"
 
+    if [ "$svc_state" = "active" ]; then
+        echo -e "${BOLD}Daemon Service:${NC}     ${GREEN}✓ Running ($SERVICE_NAME)${NC}"
+    else
+        echo -e "${BOLD}Daemon Service:${NC}     ${RED}✗ $svc_state (Run: sudo server auto)${NC}"
+    fi
+
     if [ -n "$ts_ip" ]; then
         echo -e "${BOLD}Tailscale Status:${NC}   ${GREEN}Connected ($ts_ip)${NC}"
-        if tailscale status 2>/dev/null | grep -qF "$ADGUARD_IP"; then
-            echo -e "${BOLD}Server in Mesh:${NC}     ${GREEN}✓ Present ($ADGUARD_IP)${NC}"
-        else
-            echo -e "${BOLD}Server in Mesh:${NC}     ${RED}✗ Missing ($ADGUARD_IP not shared with this account)${NC}"
-        fi
+        ts_status_out=$(tailscale status 2>/dev/null || true)
+        local ip peer_summary=""
+        local -a ips_arr=()
+        IFS=',' read -ra ips_arr <<< "$ADGUARD_IPS"
+        for ip in "${ips_arr[@]}"; do
+            [ -z "$ip" ] && continue
+            if printf "%s\n" "$ts_status_out" | grep -qE "(^|[[:space:]])${ip//./\\.}([[:space:]]|$)"; then
+                peer_summary="${peer_summary}${GREEN}✓ ${ip}${NC}  "
+            else
+                peer_summary="${peer_summary}${RED}✗ ${ip} (missing)${NC}  "
+            fi
+        done
+        echo -e "${BOLD}Server(s) in Mesh:${NC}  ${peer_summary}"
     else
         echo -e "${BOLD}Tailscale Status:${NC}   ${RED}Logged Out / Disconnected${NC} (Run: ${CYAN}server login${NC})"
     fi
 
     case "$mode" in
         on)
-            echo -e "${BOLD}Operating Mode:${NC}     ${CYAN}🔒 FORCED ON${NC} (All DNS packets locked to $ADGUARD_IP)"
+            echo -e "${BOLD}Operating Mode:${NC}     ${CYAN}🔒 FORCED ON${NC} (Locked to $PRIMARY_ADGUARD_IP)"
             ;;
         off)
             echo -e "${BOLD}Operating Mode:${NC}     ${YELLOW}🔓 FORCED OFF${NC} (Bypassing server -> Natural DNS)"
             ;;
         *)
-            echo -e "${BOLD}Operating Mode:${NC}     ${GREEN}🤖 AUTO FAILOVER${NC} (Adaptive RFC 1035 DNS verification)"
+            echo -e "${BOLD}Operating Mode:${NC}     ${GREEN}🤖 AUTO FAILOVER${NC} (Targets: $ADGUARD_IPS)"
             ;;
     esac
 
@@ -943,11 +1222,11 @@ show_status() {
     if probe_out=$(live_dns_verify 2>/dev/null); then
         echo -e "${GREEN}✓ ${probe_out}${NC}"
     else
-        echo -e "${RED}✗ ${probe_out:-OFFLINE} (Daemon status: ${last_probe})${NC}"
+        echo -e "${RED}✗ ${probe_out:-OFFLINE} (Daemon: ${last_probe})${NC}"
     fi
 
     if [ "$route" = "adguard" ]; then
-        echo -e "${BOLD}Active DNS Route:${NC}   ${GREEN}🛡️ AdGuard Server ($ADGUARD_IP)${NC}"
+        echo -e "${BOLD}Active DNS Route:${NC}   ${GREEN}🛡️ AdGuard Server ($active_srv)${NC}"
     elif [ "$route" = "fallback" ]; then
         echo -e "${BOLD}Active DNS Route:${NC}   ${YELLOW}⚡ Natural Router / Public DNS${NC}"
     else
@@ -955,59 +1234,81 @@ show_status() {
     fi
 
     echo -e "${BOLD}Active /etc/resolv.conf:${NC}"
-    sed 's/^/  /' /etc/resolv.conf 2>/dev/null || true
+    sed 's/^/  /' "$RESOLV_FILE" 2>/dev/null || true
     echo -e "${BOLD}=====================================================${NC}"
-    echo -e "Commands: ${CYAN}server on${NC} | ${CYAN}server off${NC} | ${CYAN}server auto${NC} | ${CYAN}server status${NC} | ${CYAN}server ip <ip>${NC} | ${CYAN}server login${NC}\n"
+    echo -e "Commands: ${CYAN}server on${NC} | ${CYAN}server off${NC} | ${CYAN}server auto${NC} | ${CYAN}server status${NC} | ${CYAN}server ip <ip>${NC} | ${CYAN}server logs${NC} | ${CYAN}server login${NC}\n"
 }
 
 case "$CMD" in
     status|--status)
         show_status
         ;;
+    logs|--logs)
+        journalctl -u "$SERVICE_NAME" -n 40 --no-pager
+        ;;
     ip|--ip)
-        require_root_for_action
-        new_ip="${2:-}"
-        if [ -z "$new_ip" ]; then
-            echo -e "${BOLD}Current Server IP:${NC} ${CYAN}$ADGUARD_IP${NC}"
-            echo "Usage: server ip <tailscale_node_ip>"
+        require_root_for_action "$@"
+        shift || true
+        if [ $# -eq 0 ]; then
+            echo -e "${BOLD}Configured AdGuard IP(s):${NC} ${CYAN}$ADGUARD_IPS${NC}"
+            echo "Usage: server ip <primary_tailscale_ip> [secondary_tailscale_ip]"
+            exit 1
+        fi
+        raw_ips="$*"
+        raw_ips="${raw_ips// /,}"
+        clean_ips=""
+        _ip_toks=()
+        IFS=',' read -ra _ip_toks <<< "$raw_ips"
+        for tok in "${_ip_toks[@]}"; do
+            [ -z "$tok" ] && continue
+            if ! validate_ipv4 "$tok"; then
+                echo -e "${RED}❌ Invalid IPv4 address: '$tok'${NC}"
+                exit 1
+            fi
+            clean_ips="${clean_ips:+${clean_ips},}${tok}"
+        done
+        if [ -z "$clean_ips" ]; then
+            echo -e "${RED}❌ No valid IP provided.${NC}"
             exit 1
         fi
         install -d -m 0755 -o root -g root "$STATE_DIR"
-        printf "%s\n" "$new_ip" > "$SERVER_IP_FILE"
+        printf "%s\n" "$clean_ips" > "$SERVER_IP_FILE"
         chmod 0644 "$SERVER_IP_FILE"
-        ADGUARD_IP="$new_ip"
-        echo -e "${GREEN}✓ Target AdGuard server IP updated to:${NC} ${BOLD}$new_ip${NC}"
-        signal_daemon
+        load_mesh_config
+        echo -e "${GREEN}✓ Target AdGuard endpoint(s) updated to:${NC} ${BOLD}$ADGUARD_IPS${NC}"
+        cur_mode="auto"
+        [ -f "$MODE_FILE" ] && IFS= read -r cur_mode < "$MODE_FILE" 2>/dev/null || true
+        set_mode "$cur_mode"
         show_status
         ;;
     on|--on)
-        require_root_for_action
+        require_root_for_action "$@"
         ensure_tailscale_authenticated || true
         set_mode "on"
-        echo -e "${GREEN}${BOLD}🔒 [SERVER ON]${NC} Forced all DNS traffic strictly through ${BOLD}$ADGUARD_IP${NC}."
+        echo -e "${GREEN}${BOLD}🔒 [SERVER ON]${NC} Forced DNS traffic through ${BOLD}$ADGUARD_IPS${NC}."
         show_status
         ;;
     off|--off)
-        require_root_for_action
+        require_root_for_action "$@"
         set_mode "off"
-        echo -e "${YELLOW}${BOLD}🔓 [SERVER OFF]${NC} Switched to normal/natural DNS (bypassing AdGuard server)."
+        echo -e "${YELLOW}${BOLD}🔓 [SERVER OFF]${NC} Switched to natural DNS (bypassing AdGuard server)."
         show_status
         ;;
     auto|--auto)
-        require_root_for_action
+        require_root_for_action "$@"
         ensure_tailscale_authenticated || true
         set_mode "auto"
         echo -e "${GREEN}${BOLD}🤖 [SERVER AUTO]${NC} Real-time adaptive DNS failover enabled!"
         show_status
         ;;
     login|--login)
-        require_root_for_action
+        require_root_for_action "$@"
         ensure_tailscale_authenticated
         signal_daemon
         show_status
         ;;
     uninstall|--uninstall)
-        require_root_for_action
+        require_root_for_action "$@"
         echo -e "${YELLOW}🗑️ Uninstalling Sathwik Server Mesh...${NC}"
         systemctl disable --now "$SERVICE_NAME" 2>/dev/null || true
         rm -f "/etc/systemd/system/$SERVICE_NAME"
@@ -1020,21 +1321,22 @@ case "$CMD" in
     *)
         echo -e "${BOLD}Sathwik Server Mesh CLI${NC}"
         echo "Usage:"
-        echo "  server status     Show live mesh & RFC 1035 DNS status (no sudo required)"
-        echo "  server on         Force all DNS queries to $ADGUARD_IP (even if offline)"
-        echo "  server off        Force normal/natural DNS (even if server is online)"
-        echo "  server auto       Automatic real-time failover (Default)"
-        echo "  server login      Open Tailscale login portal & verify mesh"
-        echo "  server uninstall  Remove daemon and restore original resolver symlink/file"
+        echo "  server status           Show live mesh & RFC 1035 DNS status (no sudo needed)"
+        echo "  server on               Force all DNS queries via $ADGUARD_IPS"
+        echo "  server off              Bypass AdGuard server and use router/public DNS"
+        echo "  server auto             Real-time adaptive failover (Default)"
+        echo "  server ip <ip> [ip2]    Update primary (and optional backup) AdGuard IP"
+        echo "  server logs             Inspect recent daemon logs"
+        echo "  server login            Authenticate Tailscale & verify mesh peers"
+        echo "  server uninstall        Remove daemon & restore original system DNS"
         exit 1
         ;;
 esac
 EOF_CLI
-
 chmod 0755 "$CLI_BIN"
 
 # ------------------------------------------------------------------------------
-# 5. CONFIGURE NETWORKMANAGER & SYSTEMD SERVICE UNIT
+# 7. CONFIGURE NETWORKMANAGER & SYSTEMD SERVICE UNIT
 # ------------------------------------------------------------------------------
 snapshot_original_resolver
 
@@ -1058,8 +1360,8 @@ Type=simple
 ExecStart=$DAEMON_BIN
 Restart=always
 RestartSec=2
-MemoryMax=16M
-CPUQuota=3%
+MemoryMax=64M
+CPUQuota=5%
 ProtectSystem=true
 ReadWritePaths=/etc /var/lib/sathwik-mesh /run/sathwik-mesh
 RuntimeDirectory=sathwik-mesh
@@ -1073,10 +1375,10 @@ WantedBy=multi-user.target
 EOF_SERVICE
 
 # ------------------------------------------------------------------------------
-# 6. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
+# 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.0.0 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed

@@ -126,10 +126,12 @@ The installer creates the `server` command.
 
 | Command | Description |
 |---|---|
-| `server status` | Display Tailscale state, operating mode, DNS probe result, active route, and resolver contents. |
-| `sudo server on` | Force DNS routing to the configured AdGuard endpoint. |
+| `server status` | Display daemon state, Tailscale status, peer checks, multi-retry DNS probe result, and active resolver. |
+| `sudo server on` | Force DNS routing to the configured AdGuard endpoint(s). |
 | `sudo server off` | Force the fallback / normal DNS route. |
 | `sudo server auto` | Enable automatic failover and recovery. |
+| `sudo server ip <ip> [ip2]` | Configure primary (and optional backup) Tailscale AdGuard server IP(s). |
+| `server logs` | Inspect the latest `sathwik-dnsd` daemon journal entries. |
 | `sudo server login` | Start or complete Tailscale authentication and check mesh visibility. |
 | `sudo server uninstall` | Remove the MESHGUARD daemon and CLI and attempt to restore the saved resolver configuration. |
 
@@ -197,13 +199,15 @@ The current installer creates or uses these paths:
 
 | Path | Purpose |
 |---|---|
-| `/usr/local/lib/sathwik-mesh/sathwik-dnsd` | Background DNS monitoring and failover daemon. |
+| `/usr/local/lib/sathwik-mesh/common.sh` | Shared configuration, validation, and atomic resolver helper library. |
+| `/usr/local/lib/sathwik-mesh/dns_probe.py` | Persistent & single-shot RFC 1035 DNS wire-format validator and MagicDNS detector. |
+| `/usr/local/lib/sathwik-mesh/sathwik-dnsd` | Background DNS monitoring and adaptive failover daemon. |
 | `/usr/local/bin/server` | User-facing CLI controller. |
-| `/etc/systemd/system/sathwik-dnsd.service` | systemd service definition. |
+| `/etc/systemd/system/sathwik-dnsd.service` | systemd service definition (`ProtectSystem=true`, `ReadWritePaths`, `MemoryMax=64M`). |
 | `/etc/NetworkManager/conf.d/99-sathwik-dns.conf` | NetworkManager drop-in written when the relevant directory exists. |
-| `/var/lib/sathwik-mesh/` | Persistent mode and resolver-backup state. |
+| `/var/lib/sathwik-mesh/` | Persistent mode, server IP list, and resolver-backup state. |
 | `/var/lib/sathwik-mesh/resolver-backup/` | Initial resolver and DNS-manager snapshot. |
-| `/run/sathwik-mesh/` | Runtime state, probe status, and daemon control FIFO. |
+| `/run/sathwik-mesh/` | Runtime state, active server, probe status, and daemon control FIFO. |
 
 The default AdGuard endpoint in the current installer is `100.102.245.39`.
 
@@ -254,7 +258,7 @@ cat /etc/resolv.conf
 
 The following items are important to validate before using the current installer on a machine with a customized DNS setup:
 
-1. **systemd write access:** the generated service sets `ProtectSystem=full`, which makes most of the filesystem hierarchy read-only inside the service sandbox, including `/etc`. The daemon also updates `/etc/resolv.conf`. Verify that those writes succeed; a carefully scoped systemd write exception may be needed. See the [systemd.exec documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#ProtectSystem=).
+1. **systemd write access:** the generated service sets `ProtectSystem=true` paired with explicit `ReadWritePaths=/etc /var/lib/sathwik-mesh /run/sathwik-mesh` and `RuntimeDirectory=sathwik-mesh` so `/etc/resolv.conf` updates succeed across reboots. See the [systemd.exec documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#ProtectSystem=).
 2. **NetworkManager drop-in:** the installer writes `99-sathwik-dns.conf`, and the current uninstall routine removes that path. Back up any pre-existing file with that exact name before installing.
 3. **Forced-mode authentication handling:** the CLI currently tolerates a failed Tailscale authentication helper when entering `on` or `auto`. Verify Tailscale connectivity before relying on the forced route.
 4. **Bash DNS fallback:** the Python worker performs the more complete DNS response checks. The Bash fallback is less comprehensive and should not be treated as equivalent packet validation.
@@ -282,6 +286,9 @@ MESHGUARD/
 ├── .github/
 │   └── workflows/
 │       └── shellcheck.yml
+├── CHANGELOG.md
+├── CITATION.cff
+├── LICENSE
 ├── README.md
 └── block.sh
 ~~~

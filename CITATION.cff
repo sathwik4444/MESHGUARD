@@ -6,8 +6,8 @@ authors:
     alias: "sathwik4444"
     email: "sathwikinteti@gmail.com"
 title: "MESHGUARD: Resilient Linux DNS Routing and Adaptive Failover over Tailscale"
-version: 1.2.1
-date-released: 2026-11-03
+version: 2.0.0
+date-released: 2026-11-26
 url: "https://github.com/sathwik4444/MESHGUARD"
 repository-code: "https://github.com/sathwik4444/MESHGUARD"
 keywords:
