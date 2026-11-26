@@ -126,13 +126,16 @@ The installer creates the `server` command.
 
 | Command | Description |
 |---|---|
-| `server status` | Display daemon state, Tailscale status, peer checks, multi-retry DNS probe result, and active resolver. |
+| `server status` | Display installed version, update notice, daemon state, Tailscale status, DNS probe, and resolver. |
 | `sudo server on` | Force DNS routing to the configured AdGuard endpoint(s). |
 | `sudo server off` | Force the fallback / normal DNS route. |
 | `sudo server auto` | Enable automatic failover and recovery. |
 | `sudo server ip <ip> [ip2]` | Configure primary (and optional backup) Tailscale AdGuard server IP(s). |
+| `server check-update` | Check pinned GitHub repo (`sathwik4444/MESHGUARD`) for newer version. |
+| `sudo server update` | Download, verify SHA-256 checksum, and safely upgrade in-place (preserves custom IP & Tailscale login). |
+| `server verify` | Verify local binaries against `/var/lib/sathwik-mesh/installed.sha256` and root ownership. |
 | `server logs` | Inspect the latest `sathwik-dnsd` daemon journal entries. |
-| `sudo server login` | Start or complete Tailscale authentication and check mesh visibility. |
+| `sudo server login [--switch]` | Authenticate Tailscale (use `--switch` to switch Tailscale accounts). |
 | `sudo server uninstall` | Remove the MESHGUARD daemon and CLI and attempt to restore the saved resolver configuration. |
 
 The status command is designed to work without `sudo`. State-changing commands require administrator privileges.
@@ -290,7 +293,9 @@ MESHGUARD/
 ├── CITATION.cff
 ├── LICENSE
 ├── README.md
-└── block.sh
+├── VERSION
+├── block.sh
+└── block.sh.sha256
 ~~~
 
 GitHub Actions runs ShellCheck against `block.sh` on pushes and pull requests targeting `main`. The workflow can also be started manually from the **Actions** tab.

@@ -1,23 +1,28 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.0.0)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.1.0)
 # Author: Sathwik Inteti (@sathwik4444) <sathwikinteti@gmail.com>
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
 # ==============================================================================
-# Default AdGuard Server : 100.102.245.39 (Tailscale Mesh ACL Protected)
+# Default AdGuard Server : 100.102.245.39 (Preserves custom IP on upgrades)
 # Optional Multi-Server  : sudo ./block.sh <primary_ip> [secondary_ip]
-# Terminal Commands      : server [on | off | auto | status | ip | logs | login | uninstall]
+# Terminal Commands      : server [on | off | auto | status | ip | update | check-update | verify | logs | login | uninstall]
 # Security & Architecture:
+#   - Pinned HTTPS TLS 1.2 + SHA-256 verified updates (sathwik4444/MESHGUARD only)
+#   - Once-per-login desktop update notification & local SHA-256 integrity manifest
 #   - Shared library architecture (common.sh + dns_probe.py) with zero duplication
-#   - Complete RFC 1035 DNS wire-format validation (TXID, QR, RCODE, QD/AN, A-IP)
-#   - Adaptive polling backoff & multi-retry UDP wake-on-packet for mobile servers
+#   - Complete RFC 1035 DNS wire-format validation + Wake-on-Packet UDP retry
 #   - Dynamic MagicDNS suffix discovery (zero hardcoded tailnet domains or DNS leaks)
-#   - Atomic /etc/.resolv.tmp rename(2) swap + Systemd MemoryMax=64M + setpriv notify
+#   - Atomic file swaps + /etc/.resolv.tmp rename(2) + MemoryMax=64M + setpriv notify
 # ==============================================================================
 
 set -euo pipefail
 
+EXPLICIT_IP_SUPPLIED=0
+if [ -n "${1:-}" ] || [ -n "${SATHWIK_ADGUARD_IP:-}" ]; then
+    EXPLICIT_IP_SUPPLIED=1
+fi
 PRIMARY_ARG="${1:-${SATHWIK_ADGUARD_IP:-100.102.245.39}}"
 SECONDARY_ARG="${2:-}"
 if [ -n "$SECONDARY_ARG" ]; then
@@ -37,6 +42,7 @@ STATE_DIR="/var/lib/sathwik-mesh"
 BACKUP_DIR="$STATE_DIR/resolver-backup"
 RUN_DIR="/run/sathwik-mesh"
 SERVER_IP_FILE="$STATE_DIR/server_ip"
+INSTALLED_MANIFEST="$STATE_DIR/installed.sha256"
 
 LEGACY_SUDOERS="/etc/sudoers.d/sathwik-server-cli"
 LEGACY_SERVICES=("dns-failover-guard.service" "dns-adblock-watchdog.service")
@@ -108,8 +114,18 @@ if command -v iptables >/dev/null 2>&1; then
 fi
 
 install -d -m 0755 -o root -g root "$INSTALL_DIR" "$STATE_DIR" "$BACKUP_DIR" "$RUN_DIR"
-printf "%s\n" "$ADGUARD_IPS" > "$SERVER_IP_FILE"
-chmod 0644 "$SERVER_IP_FILE"
+if [ "$EXPLICIT_IP_SUPPLIED" -eq 1 ] || [ ! -s "$SERVER_IP_FILE" ]; then
+    printf "%s\n" "$ADGUARD_IPS" > "$SERVER_IP_FILE"
+    chmod 0644 "$SERVER_IP_FILE"
+else
+    EXISTING_IPS=$(head -n 1 "$SERVER_IP_FILE" 2>/dev/null || true)
+    if [ -n "$EXISTING_IPS" ]; then
+        echo -e "${GREEN}✓ Preserving existing configured AdGuard IP(s): $EXISTING_IPS${NC}"
+    else
+        printf "%s\n" "$ADGUARD_IPS" > "$SERVER_IP_FILE"
+        chmod 0644 "$SERVER_IP_FILE"
+    fi
+fi
 
 # ------------------------------------------------------------------------------
 # 1. SNAPSHOT ORIGINAL RESOLVER & DNS MANAGER STATE (NON-DESTRUCTIVE)
@@ -239,7 +255,7 @@ install_tailscale_if_needed() {
 # ------------------------------------------------------------------------------
 # 3. WRITE UNIFIED PYTHON RFC 1035 PROBER (/usr/local/lib/sathwik-mesh/dns_probe.py)
 # ------------------------------------------------------------------------------
-cat << 'EOF_PROBE_PY' > "$PROBE_PY"
+cat << 'EOF_PROBE_PY' > "${PROBE_PY}.tmp.$$"
 #!/usr/bin/env python3
 """
 MESHGUARD RFC 1035 DNS Wire-Format Validator & Tailscale Helper.
@@ -420,20 +436,30 @@ if __name__ == "__main__":
     else:
         sys.exit(2)
 EOF_PROBE_PY
-chmod 0755 "$PROBE_PY"
+chmod 0755 "${PROBE_PY}.tmp.$$"
+chown root:root "${PROBE_PY}.tmp.$$" 2>/dev/null || true
+mv -f "${PROBE_PY}.tmp.$$" "$PROBE_PY"
 
 # ------------------------------------------------------------------------------
 # 4. WRITE SHARED MESH LIBRARY (/usr/local/lib/sathwik-mesh/common.sh)
 # ------------------------------------------------------------------------------
-cat << 'EOF_COMMON' > "$COMMON_LIB"
+cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 #!/usr/bin/env bash
 # Shared MESHGUARD configuration & atomic resolver library
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
+
+# shellcheck disable=SC2034
+MESHGUARD_VERSION="2.1.0"
+# Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
+# shellcheck disable=SC2034
+UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
 
 STATE_DIR="/var/lib/sathwik-mesh"
 SERVER_IP_FILE="$STATE_DIR/server_ip"
 MODE_FILE="$STATE_DIR/mode"
 BACKUP_DIR="$STATE_DIR/resolver-backup"
+# shellcheck disable=SC2034
+INSTALLED_MANIFEST="$STATE_DIR/installed.sha256"
 INSTALL_DIR="/usr/local/lib/sathwik-mesh"
 PROBE_PY="$INSTALL_DIR/dns_probe.py"
 NM_CONF_FILE="/etc/NetworkManager/conf.d/99-sathwik-dns.conf"
@@ -444,6 +470,10 @@ ACTIVE_ROUTE_FILE="$RUN_DIR/active_route"
 ACTIVE_SERVER_FILE="$RUN_DIR/active_server"
 LAST_STATUS_FILE="$RUN_DIR/last_probe_status"
 FIFO_FILE="$RUN_DIR/control.fifo"
+# shellcheck disable=SC2034
+AVAILABLE_UPDATE_FILE="$RUN_DIR/available_update"
+# shellcheck disable=SC2034
+LAST_UPDATE_CHECK_FILE="$RUN_DIR/last_update_check"
 RESOLV_FILE="/etc/resolv.conf"
 
 NM_RESOLV="/run/NetworkManager/resolv.conf"
@@ -460,6 +490,34 @@ FORCED_OFF_TAG="# SATHWIK-MESH:FORCED-OFF"
 
 ensure_run_dir() {
     install -d -m 0755 -o root -g root "$RUN_DIR" 2>/dev/null || mkdir -p "$RUN_DIR" 2>/dev/null || true
+}
+
+version_gt() {
+    # Returns 0 if semver $1 > $2, else 1
+    local v1="$1" v2="$2"
+    local -a a=() b=()
+    IFS='.' read -ra a <<< "$v1"
+    IFS='.' read -ra b <<< "$v2"
+    local i va vb
+    for i in 0 1 2; do
+        va="${a[$i]:-0}"
+        vb="${b[$i]:-0}"
+        if [ "$((10#$va))" -gt "$((10#$vb))" ]; then
+            return 0
+        elif [ "$((10#$va))" -lt "$((10#$vb))" ]; then
+            return 1
+        fi
+    done
+    return 1
+}
+
+fetch_remote_version() {
+    command -v curl >/dev/null 2>&1 || return 1
+    local ver
+    ver=$(curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 0 --connect-timeout 4 --max-time 10 \
+        "${UPDATE_REPO_BASE}/VERSION" 2>/dev/null | tr -d '\r\n ' || true)
+    [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    printf "%s" "$ver"
 }
 
 validate_ipv4() {
@@ -632,12 +690,14 @@ EOF
     atomic_write_resolv "$content" "fallback" ""
 }
 EOF_COMMON
-chmod 0755 "$COMMON_LIB"
+chmod 0755 "${COMMON_LIB}.tmp.$$"
+chown root:root "${COMMON_LIB}.tmp.$$" 2>/dev/null || true
+mv -f "${COMMON_LIB}.tmp.$$" "$COMMON_LIB"
 
 # ------------------------------------------------------------------------------
 # 5. WRITE THE HARDENED BACKGROUND DAEMON (/usr/local/lib/sathwik-mesh/sathwik-dnsd)
 # ------------------------------------------------------------------------------
-cat << 'EOF_DAEMON' > "$DAEMON_BIN"
+cat << 'EOF_DAEMON' > "${DAEMON_BIN}.tmp.$$"
 #!/usr/bin/env bash
 # ==============================================================================
 # SATHWIK-DNSD: HARDENED ADAPTIVE DNS FAILOVER DAEMON
@@ -675,6 +735,37 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+notify_single_uid() {
+    local uid="$1"
+    local runtime_dir="$2"
+    local urgency="$3"
+    local title="$4"
+    local body="$5"
+    local user_name gid
+
+    command -v notify-send >/dev/null 2>&1 || return 0
+    [ -S "${runtime_dir}/bus" ] || return 0
+    [ "$uid" -ge 1000 ] 2>/dev/null || return 0
+    [ "$uid" -lt 65000 ] 2>/dev/null || return 0
+    user_name=$(id -nu "$uid" 2>/dev/null || true)
+    [ -n "$user_name" ] || return 0
+
+    if command -v setpriv >/dev/null 2>&1; then
+        gid=$(id -g "$uid" 2>/dev/null || printf "%s" "$uid")
+        DISPLAY="${DISPLAY:-:0}" \
+        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+        setpriv --reuid="$uid" --regid="$gid" --clear-groups \
+            notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
+    else
+        sudo -u "$user_name" \
+            DISPLAY="${DISPLAY:-:0}" \
+            WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+            notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
+    fi
+}
+
 # Send desktop notification ONLY to active human GUI users (UID >= 1000)
 notify_desktop_users() {
     local urgency="$1"
@@ -683,29 +774,68 @@ notify_desktop_users() {
 
     command -v notify-send >/dev/null 2>&1 || return 0
 
-    local runtime_dir uid gid user_name
+    local runtime_dir uid
+    for runtime_dir in /run/user/[0-9]*; do
+        [ -d "$runtime_dir" ] || continue
+        uid="${runtime_dir##*/}"
+        notify_single_uid "$uid" "$runtime_dir" "$urgency" "$title" "$body"
+    done
+}
+
+UPDATE_CHECK_INTERVAL=21600
+LAST_UPDATE_FAIL_TIME=0
+printf -v DAEMON_START_TIME '%(%s)T' -1
+
+# Checks pinned GitHub VERSION cleanly and notifies each GUI login session AT MOST ONCE
+check_updates_once_per_login() {
+    local now=0 last_chk=0 remote_ver="" avail_ver=""
+    printf -v now '%(%s)T' -1
+
+    # Let network/DHCP settle right after boot before querying GitHub
+    [ $((now - DAEMON_START_TIME)) -ge 15 ] || return 0
+
+    [ -f "$LAST_UPDATE_CHECK_FILE" ] && IFS= read -r last_chk < "$LAST_UPDATE_CHECK_FILE" 2>/dev/null || true
+    if [ $((now - ${last_chk:-0})) -ge "$UPDATE_CHECK_INTERVAL" ] && [ $((now - LAST_UPDATE_FAIL_TIME)) -ge 300 ]; then
+        if remote_ver=$(fetch_remote_version); then
+            ensure_run_dir
+            printf "%s\n" "$now" > "$LAST_UPDATE_CHECK_FILE"
+            chmod 0644 "$LAST_UPDATE_CHECK_FILE" 2>/dev/null || true
+            if version_gt "$remote_ver" "$MESHGUARD_VERSION"; then
+                printf "%s\n" "$remote_ver" > "$AVAILABLE_UPDATE_FILE"
+                chmod 0644 "$AVAILABLE_UPDATE_FILE" 2>/dev/null || true
+                echo "[sathwik-dnsd] ⬆️ Update available on GitHub: v${MESHGUARD_VERSION} -> v${remote_ver} (Run: sudo server update)"
+            else
+                rm -f "$AVAILABLE_UPDATE_FILE" 2>/dev/null || true
+            fi
+        else
+            LAST_UPDATE_FAIL_TIME=$now
+        fi
+    fi
+
+    [ -f "$AVAILABLE_UPDATE_FILE" ] || return 0
+    IFS= read -r avail_ver < "$AVAILABLE_UPDATE_FILE" 2>/dev/null || true
+    if [ -z "$avail_ver" ] || ! version_gt "$avail_ver" "$MESHGUARD_VERSION"; then
+        rm -f "$AVAILABLE_UPDATE_FILE" 2>/dev/null || true
+        return 0
+    fi
+
+    local runtime_dir uid bus_sig marker
     for runtime_dir in /run/user/[0-9]*; do
         [ -d "$runtime_dir" ] || continue
         [ -S "${runtime_dir}/bus" ] || continue
         uid="${runtime_dir##*/}"
         [ "$uid" -ge 1000 ] 2>/dev/null || continue
         [ "$uid" -lt 65000 ] 2>/dev/null || continue
-        user_name=$(id -nu "$uid" 2>/dev/null || true)
-        [ -n "$user_name" ] || continue
 
-        if command -v setpriv >/dev/null 2>&1; then
-            gid=$(id -g "$uid" 2>/dev/null || printf "%s" "$uid")
-            DISPLAY="${DISPLAY:-:0}" \
-            WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
-            DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
-            setpriv --reuid="$uid" --regid="$gid" --clear-groups \
-                notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
-        else
-            sudo -u "$user_name" \
-                DISPLAY="${DISPLAY:-:0}" \
-                WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
-                DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
-                notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
+        bus_sig=$(stat -c '%i_%Y' "${runtime_dir}/bus" 2>/dev/null || echo "session")
+        marker="${RUN_DIR}/update_notified_${uid}_${bus_sig}"
+        if [ ! -f "$marker" ]; then
+            notify_single_uid "$uid" "$runtime_dir" "normal" \
+                "MESHGUARD Update Available (v${avail_ver})" \
+                "Running v${MESHGUARD_VERSION} -> v${avail_ver} ready. Run 'sudo server update' to verify SHA-256 & upgrade."
+            rm -f "${RUN_DIR}/update_notified_${uid}_"* 2>/dev/null || true
+            printf "1\n" > "$marker"
+            chmod 0644 "$marker" 2>/dev/null || true
         fi
     done
 }
@@ -959,15 +1089,18 @@ while true; do
             ;;
     esac
 
+    check_updates_once_per_login
     IFS= read -r -t "$SLEEP_SEC" -u 8 _ 2>/dev/null || true
 done
 EOF_DAEMON
-chmod 0755 "$DAEMON_BIN"
+chmod 0755 "${DAEMON_BIN}.tmp.$$"
+chown root:root "${DAEMON_BIN}.tmp.$$" 2>/dev/null || true
+mv -f "${DAEMON_BIN}.tmp.$$" "$DAEMON_BIN"
 
 # ------------------------------------------------------------------------------
 # 6. WRITE THE GLOBAL CLI CONTROLLER (/usr/local/bin/server)
 # ------------------------------------------------------------------------------
-cat << 'EOF_CLI' > "$CLI_BIN"
+cat << 'EOF_CLI' > "${CLI_BIN}.tmp.$$"
 #!/usr/bin/env bash
 # ==============================================================================
 # SATHWIK MESH CLI CONTROLLER ("server on | off | auto | status | ip | logs | login")
@@ -1029,19 +1162,28 @@ cleanup_ts_log() {
 }
 
 ensure_tailscale_authenticated() {
+    local force_reauth="${1:-0}"
     systemctl enable --now tailscaled.service >/dev/null 2>&1 || true
 
     local ts_ip
     ts_ip=$(tailscale ip -4 2>/dev/null || true)
 
-    if [ -z "$ts_ip" ]; then
-        echo -e "${YELLOW}⚠️ Tailscale is logged out. Starting interactive browser login...${NC}"
+    if [ -z "$ts_ip" ] || [ "$force_reauth" -eq 1 ]; then
+        if [ "$force_reauth" -eq 1 ]; then
+            echo -e "${YELLOW}🔄 Switching / re-authenticating Tailscale account...${NC}"
+        else
+            echo -e "${YELLOW}⚠️ Tailscale is logged out. Starting interactive browser login...${NC}"
+        fi
         ensure_run_dir
         umask 077
         _TS_LOGIN_LOG=$(mktemp "$RUN_DIR/ts_login.XXXXXXXXXX")
         trap cleanup_ts_log EXIT INT TERM
 
-        tailscale up --accept-dns=false --qr >"$_TS_LOGIN_LOG" 2>&1 &
+        if [ "$force_reauth" -eq 1 ]; then
+            tailscale up --force-reauth --accept-dns=false --qr >"$_TS_LOGIN_LOG" 2>&1 &
+        else
+            tailscale up --accept-dns=false --qr >"$_TS_LOGIN_LOG" 2>&1 &
+        fi
         local pid=$!
         local opened=0
 
@@ -1175,10 +1317,17 @@ show_status() {
     local svc_state="inactive"
     svc_state=$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo "inactive")
 
+    local avail_ver=""
+    [ -f "$AVAILABLE_UPDATE_FILE" ] && IFS= read -r avail_ver < "$AVAILABLE_UPDATE_FILE" 2>/dev/null || true
+
     local ts_ip ts_status_out=""
     ts_ip=$(tailscale ip -4 2>/dev/null || echo "")
 
-    echo -e "\n${BOLD}================ SATHWIK SERVER MESH ================${NC}"
+    echo -e "\n${BOLD}================ SATHWIK SERVER MESH (v${MESHGUARD_VERSION}) ================${NC}"
+
+    if [ -n "$avail_ver" ] && version_gt "$avail_ver" "$MESHGUARD_VERSION"; then
+        echo -e "${BOLD}Update Status:${NC}      ${YELLOW}⬆️ Update Available: v${MESHGUARD_VERSION} -> v${avail_ver} (Run: ${CYAN}sudo server update${YELLOW})${NC}"
+    fi
 
     if [ "$svc_state" = "active" ]; then
         echo -e "${BOLD}Daemon Service:${NC}     ${GREEN}✓ Running ($SERVICE_NAME)${NC}"
@@ -1235,8 +1384,126 @@ show_status() {
 
     echo -e "${BOLD}Active /etc/resolv.conf:${NC}"
     sed 's/^/  /' "$RESOLV_FILE" 2>/dev/null || true
-    echo -e "${BOLD}=====================================================${NC}"
-    echo -e "Commands: ${CYAN}server on${NC} | ${CYAN}server off${NC} | ${CYAN}server auto${NC} | ${CYAN}server status${NC} | ${CYAN}server ip <ip>${NC} | ${CYAN}server logs${NC} | ${CYAN}server login${NC}\n"
+    echo -e "${BOLD}==========================================================${NC}"
+    echo -e "Commands: ${CYAN}server on${NC} | ${CYAN}server off${NC} | ${CYAN}server auto${NC} | ${CYAN}server status${NC} | ${CYAN}server ip <ip>${NC}"
+    echo -e "          ${CYAN}server update${NC} | ${CYAN}server verify${NC} | ${CYAN}server logs${NC} | ${CYAN}server login [--switch]${NC}\n"
+}
+
+perform_check_update() {
+    echo -e "${CYAN}🔎 Checking pinned origin (${UPDATE_REPO_BASE})...${NC}"
+    local remote_ver
+    if ! remote_ver=$(fetch_remote_version); then
+        echo -e "${RED}❌ Could not fetch remote VERSION over TLS 1.2 from GitHub.${NC}"
+        return 1
+    fi
+    if version_gt "$remote_ver" "$MESHGUARD_VERSION"; then
+        echo -e "${YELLOW}⬆️ Update available: v${MESHGUARD_VERSION} -> v${remote_ver}${NC}"
+        echo -e "Run ${CYAN}sudo server update${NC} to download, verify SHA-256, and upgrade safely."
+        if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+            ensure_run_dir
+            printf "%s\n" "$remote_ver" > "$AVAILABLE_UPDATE_FILE"
+            chmod 0644 "$AVAILABLE_UPDATE_FILE" 2>/dev/null || true
+        fi
+        return 0
+    else
+        echo -e "${GREEN}✓ You are on the latest MESHGUARD version (v${MESHGUARD_VERSION}).${NC}"
+        if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+            rm -f "$AVAILABLE_UPDATE_FILE" 2>/dev/null || true
+        fi
+        return 0
+    fi
+}
+
+perform_verify_integrity() {
+    echo -e "${BOLD}🔐 MESHGUARD Local File Integrity Check (v${MESHGUARD_VERSION})${NC}"
+    if [ ! -f "$INSTALLED_MANIFEST" ]; then
+        echo -e "${YELLOW}⚠️ Integrity manifest not found ($INSTALLED_MANIFEST). Re-run 'sudo server update --force' or 'sudo ./block.sh'.${NC}"
+        return 1
+    fi
+    local rc=0 f owner
+    if sha256sum -c "$INSTALLED_MANIFEST"; then
+        echo -e "${GREEN}✓ SHA-256 digests verified cleanly against install manifest.${NC}"
+    else
+        echo -e "${RED}❌ SHA-256 verification FAILED! Local files were modified.${NC}"
+        rc=1
+    fi
+    for f in "$INSTALL_DIR/common.sh" "$INSTALL_DIR/dns_probe.py" "$INSTALL_DIR/sathwik-dnsd" "/usr/local/bin/server"; do
+        owner=$(stat -c '%u:%g' "$f" 2>/dev/null || echo "unknown")
+        if [ "$owner" != "0:0" ]; then
+            echo -e "${RED}❌ Unsafe file ownership on $f ($owner != 0:0 root:root)${NC}"
+            rc=1
+        fi
+    done
+    [ "$rc" -eq 0 ] && echo -e "${GREEN}✓ Root ownership (root:root) verified across all binaries.${NC}"
+    return "$rc"
+}
+
+perform_secure_update() {
+    local force_flag="${1:-}"
+    echo -e "${CYAN}🔒 Verifying upstream version from pinned repo: ${UPDATE_REPO_BASE}${NC}"
+    local remote_ver
+    if ! remote_ver=$(fetch_remote_version); then
+        echo -e "${RED}❌ Failed to verify GitHub VERSION file over TLS 1.2 (zero redirects allowed).${NC}"
+        exit 1
+    fi
+
+    if [ "$force_flag" != "--force" ] && ! version_gt "$remote_ver" "$MESHGUARD_VERSION"; then
+        echo -e "${GREEN}✓ Already running latest MESHGUARD (v${MESHGUARD_VERSION}). Pass --force to reinstall.${NC}"
+        rm -f "$AVAILABLE_UPDATE_FILE" 2>/dev/null || true
+        exit 0
+    fi
+
+    echo -e "${CYAN}⬇️ Downloading release v${remote_ver} and SHA-256 checksum...${NC}"
+    ensure_run_dir
+    umask 077
+    local tmp_sha tmp_script
+    tmp_sha=$(mktemp "$RUN_DIR/block.sha256.XXXXXXXXXX")
+    tmp_script=$(mktemp "$RUN_DIR/block.sh.XXXXXXXXXX")
+
+    if ! curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 0 --connect-timeout 5 --max-time 20 \
+        "${UPDATE_REPO_BASE}/block.sh.sha256" -o "$tmp_sha"; then
+        rm -f -- "$tmp_sha" "$tmp_script"
+        echo -e "${RED}❌ Failed to fetch block.sh.sha256 from GitHub. Update aborted.${NC}"
+        exit 1
+    fi
+
+    local expected_hash actual_hash
+    expected_hash=$(awk '/^[0-9a-f]{64}[[:space:]]+(\*?block\.sh)$/{print $1; exit}' "$tmp_sha" || true)
+    rm -f -- "$tmp_sha"
+    if [ -z "$expected_hash" ]; then
+        rm -f -- "$tmp_script"
+        echo -e "${RED}❌ Invalid block.sh.sha256 manifest format from upstream. Update aborted.${NC}"
+        exit 1
+    fi
+
+    if ! curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 0 --connect-timeout 5 --max-time 30 \
+        "${UPDATE_REPO_BASE}/block.sh" -o "$tmp_script"; then
+        rm -f -- "$tmp_script"
+        echo -e "${RED}❌ Failed to download block.sh from GitHub. Update aborted.${NC}"
+        exit 1
+    fi
+
+    actual_hash=$(sha256sum "$tmp_script" | awk '{print $1}')
+    if [ "$actual_hash" != "$expected_hash" ]; then
+        rm -f -- "$tmp_script"
+        echo -e "${RED}❌ SECURITY ALERT: SHA-256 checksum mismatch!${NC}"
+        echo -e "   Expected: $expected_hash"
+        echo -e "   Actual:   $actual_hash"
+        echo -e "${RED}   Update aborted — installer may be corrupted or tampered.${NC}"
+        exit 1
+    fi
+    echo -e "${GREEN}✓ Cryptographic SHA-256 verification passed ($actual_hash).${NC}"
+
+    if ! bash -n "$tmp_script"; then
+        rm -f -- "$tmp_script"
+        echo -e "${RED}❌ Downloaded installer failed bash syntax check. Update aborted.${NC}"
+        exit 1
+    fi
+    chmod 0700 "$tmp_script"
+    rm -f "$AVAILABLE_UPDATE_FILE" "${RUN_DIR}/update_notified_"* 2>/dev/null || true
+
+    echo -e "${CYAN}🚀 Applying verified v${remote_ver} upgrade (preserving IP, mode & Tailscale login)...${NC}"
+    exec bash -c 'rc=0; bash "$1" || rc=$?; rm -f -- "$1"; exit "$rc"' _ "$tmp_script"
 }
 
 case "$CMD" in
@@ -1245,6 +1512,16 @@ case "$CMD" in
         ;;
     logs|--logs)
         journalctl -u "$SERVICE_NAME" -n 40 --no-pager
+        ;;
+    check-update|--check-update)
+        perform_check_update
+        ;;
+    verify|--verify)
+        perform_verify_integrity
+        ;;
+    update|--update)
+        require_root_for_action "$@"
+        perform_secure_update "${2:-}"
         ;;
     ip|--ip)
         require_root_for_action "$@"
@@ -1303,7 +1580,14 @@ case "$CMD" in
         ;;
     login|--login)
         require_root_for_action "$@"
-        ensure_tailscale_authenticated
+        case "${2:-}" in
+            --switch|--reauth|switch)
+                ensure_tailscale_authenticated 1
+                ;;
+            *)
+                ensure_tailscale_authenticated 0
+                ;;
+        esac
         signal_daemon
         show_status
         ;;
@@ -1319,21 +1603,31 @@ case "$CMD" in
         echo -e "${GREEN}✓ Uninstalled cleanly and restored original resolver state.${NC}"
         ;;
     *)
-        echo -e "${BOLD}Sathwik Server Mesh CLI${NC}"
+        echo -e "${BOLD}Sathwik Server Mesh CLI (v${MESHGUARD_VERSION})${NC}"
         echo "Usage:"
-        echo "  server status           Show live mesh & RFC 1035 DNS status (no sudo needed)"
-        echo "  server on               Force all DNS queries via $ADGUARD_IPS"
-        echo "  server off              Bypass AdGuard server and use router/public DNS"
-        echo "  server auto             Real-time adaptive failover (Default)"
-        echo "  server ip <ip> [ip2]    Update primary (and optional backup) AdGuard IP"
-        echo "  server logs             Inspect recent daemon logs"
-        echo "  server login            Authenticate Tailscale & verify mesh peers"
-        echo "  server uninstall        Remove daemon & restore original system DNS"
+        echo "  server status             Show live mesh, version & RFC 1035 DNS status"
+        echo "  server on                 Force all DNS queries via $ADGUARD_IPS"
+        echo "  server off                Bypass AdGuard server and use router/public DNS"
+        echo "  server auto               Real-time adaptive failover (Default)"
+        echo "  server ip <ip> [ip2]      Update primary (and optional backup) AdGuard IP"
+        echo "  server check-update       Check pinned GitHub repo for newer version"
+        echo "  server update [--force]   SHA-256 verified secure upgrade from GitHub"
+        echo "  server verify             Verify local binaries against root SHA-256 manifest"
+        echo "  server logs               Inspect recent daemon logs"
+        echo "  server login [--switch]   Authenticate or switch Tailscale account"
+        echo "  server uninstall          Remove daemon & restore original system DNS"
         exit 1
         ;;
 esac
 EOF_CLI
-chmod 0755 "$CLI_BIN"
+chmod 0755 "${CLI_BIN}.tmp.$$"
+chown root:root "${CLI_BIN}.tmp.$$" 2>/dev/null || true
+mv -f "${CLI_BIN}.tmp.$$" "$CLI_BIN"
+
+sha256sum "$COMMON_LIB" "$PROBE_PY" "$DAEMON_BIN" "$CLI_BIN" > "$INSTALLED_MANIFEST"
+chmod 0644 "$INSTALLED_MANIFEST"
+chown root:root "$INSTALLED_MANIFEST" 2>/dev/null || true
+rm -f "$RUN_DIR/available_update" "$RUN_DIR/update_notified_"* 2>/dev/null || true
 
 # ------------------------------------------------------------------------------
 # 7. CONFIGURE NETWORKMANAGER & SYSTEMD SERVICE UNIT
@@ -1378,7 +1672,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.0.0 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.1.0 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed

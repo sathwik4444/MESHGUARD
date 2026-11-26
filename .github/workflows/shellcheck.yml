@@ -1,4 +1,4 @@
-name: ShellCheck
+name: ShellCheck & Integrity Verification
 
 on:
   push:
@@ -14,12 +14,17 @@ permissions:
 
 jobs:
   shellcheck:
-    name: ShellCheck installer
+    name: ShellCheck & Checksum CI
     runs-on: ubuntu-latest
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Verify VERSION and SHA-256 manifest
+        run: |
+          grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' VERSION
+          sha256sum -c block.sh.sha256
 
       - name: Install ShellCheck
         run: |

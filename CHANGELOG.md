@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.1.0] - 2026-11-26
+
+### 🔐 Security & Verified Updates
+- **Pinned TLS 1.2 + SHA-256 Verified Upgrades (`server update` & `server check-update`)**:
+  - Added upstream `VERSION` and `block.sh.sha256` release manifests enforced in GitHub Actions CI.
+  - `sudo server update` checks the pinned `https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main/` origin strictly over HTTPS TLS 1.2 with redirects disabled (`--max-redirs 0`), verifies the exact SHA-256 checksum of `block.sh`, runs `bash -n` syntax validation, and atomically replaces installed files via `exec` without clobbering bash offsets.
+- **Non-Destructive In-Place Re-Install & IP/Account Preservation**:
+  - Re-running the one-line installer or `sudo server update` now preserves existing custom `/var/lib/sathwik-mesh/server_ip`, operating mode, resolver snapshots, and Tailscale login unless a new IP argument is explicitly passed.
+- **Once-Per-Login Update Notification Engine**:
+  - Background daemon checks remote `VERSION` every 6 hours (after boot settles) and tracks active GUI D-Bus sessions (`uid >= 1000`, `stat /run/user/<uid>/bus`), sending **exactly one** desktop popup per login session when a new version exists. `server status` also surfaces update availability cleanly.
+- **Local Tamper Integrity Check (`server verify`) & Tailscale Account Switching**:
+  - Installer writes root-owned `/var/lib/sathwik-mesh/installed.sha256`; `server verify` checks SHA-256 digests and `root:root` ownership across all installed binaries.
+  - Added `sudo server login --switch` (`tailscale up --force-reauth`) to switch Tailscale accounts anytime while retaining `--accept-dns=false`.
+
+---
+
 ## [2.0.0] - 2026-11-26
 
 ### 🏗️ Architecture & Structure
