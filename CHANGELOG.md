@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.2.0] - 2026-11-27
+
+### 🧠 Intelligent Fault Diagnosis & Half-Loss Stress Resilience
+- **Multi-Layer Root-Cause Fault Classifier (`server doctor` + daemon `DIAG`)**:
+  - Instead of treating every failure as "Server Offline", MESHGUARD now runs a fast multi-layer probe (`CLIENT_OFFLINE`, `SERVER_HALF_LOSS`, `SERVER_DNS_GLITCH`, `SERVER_OFFLINE`) on failover and via `server doctor`.
+  - Distinguishes **true offline servers** (Tailscale/mesh & ports unreachable) from **half-alive server glitches** (peer pingable / TCP/UI port open / invalid RFC 1035 `RCODE_2` / TXID errors while UDP DNS drops) and notifies users clearly when to contact the developer vs check local Wi-Fi.
+- **"Half-Half" Packet Loss & Jitter Hardening**:
+  - Expanded per-cycle verification to 5 independent UDP attempts (`probe_adguard 2.0 3` + 2 confirmatory bursts) while keeping recovery gated on 3 consecutive clean cycles (`CONSECUTIVE_HEALTHY >= 3`) to prevent flapping on 50% packet-loss Wi-Fi links.
+  - Raised `live_dns_verify` retries to 3 so `server status` matches daemon health cleanly on jittery mobile nodes.
+- **25s Boot Grace Period & Replace-ID Clean Notifications**:
+  - Eliminated false "Server Offline" desktop alerts fired right during OS boot while Wi-Fi/Tailscale are still associating (`BOOT_GRACE_SEC=25`).
+  - Added Freedesktop icons + `notify-send -p -r` replace-ID tracking per slot (`route`, `update`) so GNOME updates the notification card cleanly in-place instead of stacking duplicates.
+
+---
+
 ## [2.1.0] - 2026-11-26
 
 ### 🔐 Security & Verified Updates

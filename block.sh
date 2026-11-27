@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.1.0)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.2.0)
 # Author: Sathwik Inteti (@sathwik4444) <sathwikinteti@gmail.com>
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
 # ==============================================================================
 # Default AdGuard Server : 100.102.245.39 (Preserves custom IP on upgrades)
 # Optional Multi-Server  : sudo ./block.sh <primary_ip> [secondary_ip]
-# Terminal Commands      : server [on | off | auto | status | ip | update | check-update | verify | logs | login | uninstall]
+# Terminal Commands      : server [on | off | auto | status | doctor | ip | update | check-update | verify | logs | login | uninstall]
 # Security & Architecture:
+#   - Root-Cause Fault Classifier (distinguishes Server Offline vs Server DNS Glitch
+#     vs Half-Loss Jitter vs Client VPN Offline) + 25s boot grace window
 #   - Pinned HTTPS TLS 1.2 + SHA-256 verified updates (sathwik4444/MESHGUARD only)
-#   - Once-per-login desktop update notification & local SHA-256 integrity manifest
+#   - Once-per-login update alerts & replace-ID clean GNOME notifications
 #   - Shared library architecture (common.sh + dns_probe.py) with zero duplication
-#   - Complete RFC 1035 DNS wire-format validation + Wake-on-Packet UDP retry
+#   - Complete RFC 1035 DNS wire-format validation + Wake-on-Packet UDP retries
 #   - Dynamic MagicDNS suffix discovery (zero hardcoded tailnet domains or DNS leaks)
 #   - Atomic file swaps + /etc/.resolv.tmp rename(2) + MemoryMax=64M + setpriv notify
 # ==============================================================================
@@ -258,21 +260,28 @@ install_tailscale_if_needed() {
 cat << 'EOF_PROBE_PY' > "${PROBE_PY}.tmp.$$"
 #!/usr/bin/env python3
 """
-MESHGUARD RFC 1035 DNS Wire-Format Validator & Tailscale Helper.
+MESHGUARD RFC 1035 DNS Wire-Format Validator, Fault Classifier & Tailscale Helper.
 Supports:
   --daemon                     Persistent coprocess worker on stdin/stdout
   --once <ips_csv> [t] [r]     Single-shot check for CLI / synchronous switches
+  --diagnose <ips_csv>         Multi-layer fault diagnosis (client vs server vs DNS glitch)
   --magicdns                   Safely emit local tailnet MagicDNS suffix
 """
 
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
 import sys
 import time
+
+DNS_PORT = int(os.environ.get("MESHGUARD_DNS_PORT", "53"))
+UI_PORT = int(os.environ.get("MESHGUARD_UI_PORT", "8084"))
+INTERNET_HOST = os.environ.get("MESHGUARD_INTERNET_HOST", "1.1.1.1")
+INTERNET_PORT = int(os.environ.get("MESHGUARD_INTERNET_PORT", "53"))
 
 
 def build_query(txid: int, domain: str = "example.com") -> bytes:
@@ -339,33 +348,75 @@ def validate_response(data: bytes, expected_txid: int):
     return True, ancount, "NOERROR"
 
 
+def udp_probe_once(target_ip: str, timeout_s: float = 2.0, port: int = DNS_PORT):
+    txid = int.from_bytes(os.urandom(2), "big")
+    pkt = build_query(txid, "example.com")
+    t0 = time.monotonic()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout_s)
+    try:
+        sock.sendto(pkt, (target_ip, port))
+        data, _ = sock.recvfrom(512)
+        ms = int((time.monotonic() - t0) * 1000)
+        ok, ancount, reason = validate_response(data, txid)
+        return ok, ms, ancount, reason
+    except Exception as e:
+        return False, int((time.monotonic() - t0) * 1000), 0, type(e).__name__
+    finally:
+        sock.close()
+
+
+def tcp_dns_probe(target_ip: str, timeout_s: float = 1.5, port: int = DNS_PORT) -> bool:
+    txid = int.from_bytes(os.urandom(2), "big")
+    pkt = build_query(txid, "example.com")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout_s)
+    try:
+        sock.connect((target_ip, port))
+        sock.sendall(struct.pack("!H", len(pkt)) + pkt)
+        len_hdr = sock.recv(2)
+        if len(len_hdr) < 2:
+            return False
+        resp_len = struct.unpack("!H", len_hdr)[0]
+        data = b""
+        while len(data) < resp_len:
+            chunk = sock.recv(resp_len - len(data))
+            if not chunk:
+                break
+            data += chunk
+        ok, _, _ = validate_response(data, txid)
+        return ok
+    except Exception:
+        return False
+    finally:
+        sock.close()
+
+
+def tcp_port_open(target_ip: str, port: int, timeout_s: float = 1.0) -> bool:
+    if port <= 0:
+        return False
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout_s)
+    try:
+        sock.connect((target_ip, port))
+        return True
+    except Exception:
+        return False
+    finally:
+        sock.close()
+
+
 def probe_single_ip(target_ip: str, timeout_s: float = 2.0, retries: int = 2):
     last_reason = "TimeoutError"
     attempts = max(1, retries)
     for attempt in range(attempts):
         cur_timeout = timeout_s if attempt == 0 else max(1.2, timeout_s * 0.8)
-        txid = int.from_bytes(os.urandom(2), "big")
-        pkt = build_query(txid, "example.com")
-        t0 = time.monotonic()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(cur_timeout)
-        try:
-            sock.sendto(pkt, (target_ip, 53))
-            data, _ = sock.recvfrom(512)
-            ms = int((time.monotonic() - t0) * 1000)
-            ok, ancount, reason = validate_response(data, txid)
-            if ok:
-                return True, ms, ancount, reason
-            last_reason = reason
-            # Logical DNS error (e.g. RCODE_2) doesn't benefit from instant retry unless transient
-        except Exception as e:
-            last_reason = type(e).__name__
-        finally:
-            sock.close()
-
+        ok, ms, ancount, reason = udp_probe_once(target_ip, cur_timeout, DNS_PORT)
+        if ok:
+            return True, ms, ancount, reason
+        last_reason = reason
         if attempt + 1 < attempts:
             time.sleep(0.15)
-
     return False, 0, 0, last_reason
 
 
@@ -383,6 +434,114 @@ def probe_targets(ips_csv: str, timeout_s: float = 2.0, retries: int = 2):
             return True, ip, ms, ancount, reason
         last_reason = reason
     return False, last_ip, 0, 0, last_reason
+
+
+def check_client_uplink() -> tuple[bool, str]:
+    # Skip Tailscale CLI requirement cleanly in non-Tailscale loopback test harnesses
+    ts_bin = shutil.which("tailscale")
+    if ts_bin and os.environ.get("MESHGUARD_SKIP_TS_CLI", "0") != "1":
+        try:
+            out = subprocess.check_output(
+                [ts_bin, "ip", "-4"], stderr=subprocess.DEVNULL, timeout=1.5
+            ).decode("utf-8", errors="replace").strip()
+            if not out:
+                return False, "Tailscale VPN is logged out or disconnected on this laptop."
+        except Exception:
+            return False, "Tailscale daemon (tailscaled) is not responding on this laptop."
+
+    if INTERNET_PORT > 0:
+        ok, _, _, _ = udp_probe_once(INTERNET_HOST, 1.5, INTERNET_PORT)
+        if not ok:
+            ok_fb, _, _, _ = udp_probe_once("8.8.8.8", 1.5, 53)
+            if not ok_fb:
+                return False, "Laptop has no internet uplink (Wi-Fi/router offline)."
+    return True, "ok"
+
+
+def check_tailscale_peer_ping(target_ip: str) -> bool:
+    ts_bin = shutil.which("tailscale")
+    if not ts_bin or os.environ.get("MESHGUARD_SKIP_TS_CLI", "0") == "1":
+        return False
+    try:
+        res = subprocess.run(
+            [ts_bin, "ping", "--c", "1", "--timeout", "1.8s", target_ip],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.5,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def diagnose_targets(ips_csv: str):
+    ips = [ip.strip() for ip in ips_csv.split(",") if ip.strip()]
+    if not ips:
+        return "CLIENT_OFFLINE", "No target AdGuard IP configured."
+
+    client_ok, client_msg = check_client_uplink()
+    if not client_ok:
+        return "CLIENT_OFFLINE", client_msg
+
+    target_ip = ips[0]
+    ok_times = []
+    reasons = []
+    proto_glitch_reasons = {
+        "TXID_MISMATCH", "INVALID_FLAGS", "NO_ANSWERS", "NO_VALID_A_RECORD",
+        "SHORT_HEADER", "BAD_QUESTION", "BAD_ANSWER_HDR", "TRUNCATED_RDATA",
+    }
+
+    for i in range(4):
+        ok, ms, _, reason = udp_probe_once(target_ip, 0.9, DNS_PORT)
+        if ok:
+            ok_times.append(ms)
+        else:
+            reasons.append(reason)
+        if i < 3:
+            time.sleep(0.05)
+
+    ok_cnt = len(ok_times)
+    last_reason = reasons[-1] if reasons else "NOERROR"
+
+    if ok_cnt == 4:
+        max_ms = max(ok_times)
+        if max_ms > 1500:
+            return "SERVER_HALF_LOSS", f"Server {target_ip} replied 4/4 but extreme jitter spiked to {max_ms}ms."
+        return "HEALTHY", f"Server {target_ip} passed 4/4 probes ({min(ok_times)}-{max_ms}ms)."
+
+    if 1 <= ok_cnt <= 3:
+        loss_pct = int(((4 - ok_cnt) / 4) * 100)
+        return (
+            "SERVER_HALF_LOSS",
+            f"Half-alive link on {target_ip}: {ok_cnt}/4 UDP DNS replies ({loss_pct}% packet loss, max {max(ok_times)}ms).",
+        )
+
+    # 0/4 UDP replies — separate genuine offline vs half-alive server/DNS bug!
+    if last_reason.startswith("RCODE_") or last_reason in proto_glitch_reasons:
+        return (
+            "SERVER_DNS_GLITCH",
+            f"Server {target_ip} replied with invalid DNS ({last_reason}) — server-side AdGuard/upstream fault.",
+        )
+
+    proofs = []
+    if tcp_dns_probe(target_ip, 1.5, DNS_PORT):
+        proofs.append(f"TCP:{DNS_PORT} OK")
+    if tcp_port_open(target_ip, UI_PORT, 1.0):
+        proofs.append(f"UI:{UI_PORT} OPEN")
+    if check_tailscale_peer_ping(target_ip):
+        proofs.append("Tailscale pong OK")
+
+    if proofs:
+        proof_str = ", ".join(proofs)
+        return (
+            "SERVER_DNS_GLITCH",
+            f"Server {target_ip} is reachable ({proof_str}), but UDP:{DNS_PORT} DNS failed ({last_reason}).",
+        )
+
+    return (
+        "SERVER_OFFLINE",
+        f"Server {target_ip} unreachable across Tailscale mesh and port {DNS_PORT} ({last_reason}).",
+    )
 
 
 def get_magicdns_suffix():
@@ -406,6 +565,12 @@ def run_daemon():
         parts = line.strip().split()
         if not parts:
             continue
+        if parts[0] == "DIAG":
+            ips_csv = parts[1] if len(parts) > 1 else "100.102.245.39"
+            fclass, fmsg = diagnose_targets(ips_csv)
+            clean_msg = fmsg.replace("|", "/").replace("\n", " ")
+            print(f"DIAG {fclass}|{clean_msg}", flush=True)
+            continue
         ips_csv = parts[0]
         timeout_s = float(parts[1]) if len(parts) > 1 else 2.0
         retries = int(parts[2]) if len(parts) > 2 else 2
@@ -422,10 +587,15 @@ if __name__ == "__main__":
         run_daemon()
     elif mode == "--magicdns":
         get_magicdns_suffix()
+    elif mode == "--diagnose":
+        ips_arg = sys.argv[2] if len(sys.argv) > 2 else "100.102.245.39"
+        fclass, fmsg = diagnose_targets(ips_arg)
+        print(f"{fclass}|{fmsg}")
+        sys.exit(0 if fclass == "HEALTHY" else 1)
     elif mode == "--once":
         ips_arg = sys.argv[2] if len(sys.argv) > 2 else "100.102.245.39"
         t_arg = float(sys.argv[3]) if len(sys.argv) > 3 else 2.0
-        r_arg = int(sys.argv[4]) if len(sys.argv) > 4 else 2
+        r_arg = int(sys.argv[4]) if len(sys.argv) > 4 else 3
         ok, ip, ms, an, reason = probe_targets(ips_arg, t_arg, r_arg)
         if ok:
             print(f"ONLINE ({ms} ms via {ip}, {reason}, {an} Answer RR)")
@@ -449,7 +619,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.1.0"
+MESHGUARD_VERSION="2.2.0"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -469,6 +639,8 @@ RUN_DIR="/run/sathwik-mesh"
 ACTIVE_ROUTE_FILE="$RUN_DIR/active_route"
 ACTIVE_SERVER_FILE="$RUN_DIR/active_server"
 LAST_STATUS_FILE="$RUN_DIR/last_probe_status"
+# shellcheck disable=SC2034
+LAST_DIAG_FILE="$RUN_DIR/last_fault_diag"
 FIFO_FILE="$RUN_DIR/control.fifo"
 # shellcheck disable=SC2034
 AVAILABLE_UPDATE_FILE="$RUN_DIR/available_update"
@@ -738,10 +910,12 @@ trap cleanup EXIT INT TERM
 notify_single_uid() {
     local uid="$1"
     local runtime_dir="$2"
-    local urgency="$3"
-    local title="$4"
-    local body="$5"
-    local user_name gid
+    local slot="$3"
+    local icon="$4"
+    local urgency="$5"
+    local title="$6"
+    local body="$7"
+    local user_name gid id_file prev_id="" new_id=""
 
     command -v notify-send >/dev/null 2>&1 || return 0
     [ -S "${runtime_dir}/bus" ] || return 0
@@ -750,27 +924,49 @@ notify_single_uid() {
     user_name=$(id -nu "$uid" 2>/dev/null || true)
     [ -n "$user_name" ] || return 0
 
+    id_file="${RUN_DIR}/notif_id_${slot}_${uid}"
+    [ -f "$id_file" ] && IFS= read -r prev_id < "$id_file" 2>/dev/null || true
+
+    local -a ns_args=(-u "$urgency" -a "Sathwik Server Mesh" -i "$icon" -c "network")
+    if [ -n "$prev_id" ] && [[ "$prev_id" =~ ^[0-9]+$ ]]; then
+        ns_args+=(-p -r "$prev_id")
+    else
+        ns_args+=(-p)
+    fi
+
+    local -a exec_cmd=()
     if command -v setpriv >/dev/null 2>&1; then
         gid=$(id -g "$uid" 2>/dev/null || printf "%s" "$uid")
+        exec_cmd=(setpriv --reuid="$uid" --regid="$gid" --clear-groups)
+    else
+        exec_cmd=(sudo -u "$user_name")
+    fi
+
+    new_id=$(DISPLAY="${DISPLAY:-:0}" \
+        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+        "${exec_cmd[@]}" notify-send "${ns_args[@]}" "$title" "$body" 2>/dev/null || true)
+    if [ -z "$new_id" ]; then
         DISPLAY="${DISPLAY:-:0}" \
         WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
-        setpriv --reuid="$uid" --regid="$gid" --clear-groups \
-            notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
-    else
-        sudo -u "$user_name" \
-            DISPLAY="${DISPLAY:-:0}" \
-            WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
-            DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
-            notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
+        "${exec_cmd[@]}" notify-send -u "$urgency" -a "Sathwik Server Mesh" -i "$icon" "$title" "$body" >/dev/null 2>&1 || true
+    fi
+
+    if [ -n "$new_id" ] && [[ "$new_id" =~ ^[0-9]+$ ]]; then
+        ensure_run_dir
+        printf "%s\n" "$new_id" > "$id_file"
+        chmod 0644 "$id_file" 2>/dev/null || true
     fi
 }
 
 # Send desktop notification ONLY to active human GUI users (UID >= 1000)
 notify_desktop_users() {
-    local urgency="$1"
-    local title="$2"
-    local body="$3"
+    local slot="$1"
+    local icon="$2"
+    local urgency="$3"
+    local title="$4"
+    local body="$5"
 
     command -v notify-send >/dev/null 2>&1 || return 0
 
@@ -778,7 +974,7 @@ notify_desktop_users() {
     for runtime_dir in /run/user/[0-9]*; do
         [ -d "$runtime_dir" ] || continue
         uid="${runtime_dir##*/}"
-        notify_single_uid "$uid" "$runtime_dir" "$urgency" "$title" "$body"
+        notify_single_uid "$uid" "$runtime_dir" "$slot" "$icon" "$urgency" "$title" "$body"
     done
 }
 
@@ -830,9 +1026,9 @@ check_updates_once_per_login() {
         bus_sig=$(stat -c '%i_%Y' "${runtime_dir}/bus" 2>/dev/null || echo "session")
         marker="${RUN_DIR}/update_notified_${uid}_${bus_sig}"
         if [ ! -f "$marker" ]; then
-            notify_single_uid "$uid" "$runtime_dir" "normal" \
-                "MESHGUARD Update Available (v${avail_ver})" \
-                "Running v${MESHGUARD_VERSION} -> v${avail_ver} ready. Run 'sudo server update' to verify SHA-256 & upgrade."
+            notify_single_uid "$uid" "$runtime_dir" "update" "software-update-available" "normal" \
+                "Sathwik Server Mesh • Update v${avail_ver}" \
+                "Installed v${MESHGUARD_VERSION} -> v${avail_ver} ready. Run 'sudo server update' to verify SHA-256 & upgrade."
             rm -f "${RUN_DIR}/update_notified_${uid}_"* 2>/dev/null || true
             printf "1\n" > "$marker"
             chmod 0644 "$marker" 2>/dev/null || true
@@ -938,6 +1134,7 @@ probe_adguard_fallback() {
 }
 
 VERIFIED_IP=""
+VERIFIED_MS="0"
 probe_adguard() {
     local timeout_sec="${1:-2.0}"
     local retries="${2:-2}"
@@ -963,28 +1160,60 @@ probe_adguard() {
                     chmod 0644 "$LAST_STATUS_FILE" 2>/dev/null || true
                     if [ "$r_status" = "OK" ]; then
                         VERIFIED_IP="$r_ip"
+                        VERIFIED_MS="$r_ms"
                         return 0
                     else
                         VERIFIED_IP=""
+                        VERIFIED_MS="0"
                         return 1
                     fi
                 fi
             fi
         fi
     fi
+    VERIFIED_MS="10"
     probe_adguard_fallback "$timeout_sec"
 }
 
-# Two-stage adaptive health verification:
-# Stage 1: 2.0s UDP probe with immediate wake-on-packet retry (catches Android Wi-Fi DTIM sleep)
-# Stage 2: 2 rapid confirmatory UDP probes (1.5s, 0.35s apart) before declaring cycle failed
+LAST_FAULT_CLASS="SERVER_OFFLINE"
+LAST_FAULT_MSG="Server unreachable."
+diagnose_adguard_fault() {
+    LAST_FAULT_CLASS="SERVER_OFFLINE"
+    LAST_FAULT_MSG="AdGuard server ($ADGUARD_IPS) is unreachable."
+
+    if [ "$USE_PY_COPROC" -eq 1 ]; then
+        if ! kill -0 "$COPROC_PID" 2>/dev/null; then
+            start_py_coproc
+        fi
+        if kill -0 "$COPROC_PID" 2>/dev/null; then
+            local dline=""
+            if printf "DIAG %s\n" "$ADGUARD_IPS" >&"${DNS_WORKER[1]}" 2>/dev/null; then
+                if IFS= read -r -t 10 -u "${DNS_WORKER[0]}" dline 2>/dev/null; then
+                    if [[ "$dline" == DIAG\ * ]]; then
+                        local payload="${dline#DIAG }"
+                        LAST_FAULT_CLASS="${payload%%|*}"
+                        LAST_FAULT_MSG="${payload#*|}"
+                    fi
+                fi
+            fi
+        fi
+    fi
+
+    ensure_run_dir
+    printf "%s|%s\n" "$LAST_FAULT_CLASS" "$LAST_FAULT_MSG" > "$LAST_DIAG_FILE"
+    chmod 0644 "$LAST_DIAG_FILE" 2>/dev/null || true
+}
+
+# Two-stage adaptive health verification (absorbs 50% loss & phone Wi-Fi radio sleep):
+# Stage 1: 2.0s UDP probe with up to 3 wake-on-packet attempts
+# Stage 2: 2 rapid confirmatory UDP probes (1.5s, 0.3s apart) -> 5 probes per cycle
 verify_server_health() {
-    if probe_adguard 2.0 2; then
+    if probe_adguard 2.0 3; then
         return 0
     fi
     local i=1
     while [ "$i" -le 2 ]; do
-        IFS= read -r -t 0.35 -u 8 _ 2>/dev/null || true
+        IFS= read -r -t 0.3 -u 8 _ 2>/dev/null || true
         if probe_adguard 1.5 1; then
             return 0
         fi
@@ -993,11 +1222,38 @@ verify_server_health() {
     return 1
 }
 
+emit_fault_notification() {
+    case "$LAST_FAULT_CLASS" in
+        SERVER_DNS_GLITCH)
+            notify_desktop_users "route" "dialog-warning" "normal" \
+                "Sathwik Server Mesh • Server Bug Detected" \
+                "${LAST_FAULT_MSG} Fallback DNS active — contact developer Sathwik."
+            ;;
+        SERVER_HALF_LOSS)
+            notify_desktop_users "route" "dialog-warning" "normal" \
+                "Sathwik Server Mesh • Unstable Server Link" \
+                "${LAST_FAULT_MSG} Fallback DNS active to keep browsing smooth — contact developer if persistent."
+            ;;
+        CLIENT_OFFLINE)
+            notify_desktop_users "route" "network-vpn" "normal" \
+                "Sathwik Server Mesh • Laptop VPN Offline" \
+                "${LAST_FAULT_MSG} Check Wi-Fi or run 'sudo server login'."
+            ;;
+        *)
+            notify_desktop_users "route" "network-offline" "normal" \
+                "Sathwik Server Mesh • Server Offline" \
+                "${LAST_FAULT_MSG} Internet stays active via natural fallback DNS."
+            ;;
+    esac
+}
+
 CONSECUTIVE_HEALTHY=0
 CONSECUTIVE_FAILURE=0
 WARNED_FORCED_ON_OFFLINE=0
 LAST_NOTIF_TIME=0
 NOTIF_COOLDOWN=180
+BOOT_GRACE_SEC=25
+BOOT_SILENT_NOTIFIED=0
 
 while true; do
     load_mesh_config
@@ -1020,13 +1276,16 @@ while true; do
             fi
             if ! probe_adguard 2.0 2; then
                 if [ "$WARNED_FORCED_ON_OFFLINE" -eq 0 ]; then
-                    echo "[sathwik-dnsd] ⚠️ WARNING: Mode is FORCED ON, but $ADGUARD_IPS unreachable! Run 'server auto' or 'server off'."
-                    notify_desktop_users "critical" "AdGuard Server Unreachable (Forced ON)" \
-                        "Server $PRIMARY_ADGUARD_IP is offline while 'server on' is locked. Run 'server auto' to restore DNS."
+                    diagnose_adguard_fault
+                    echo "[sathwik-dnsd] ⚠️ WARNING: Mode FORCED ON, fault=${LAST_FAULT_CLASS}: ${LAST_FAULT_MSG}"
+                    notify_desktop_users "route" "dialog-warning" "critical" \
+                        "Sathwik Server Mesh • Forced Route Down" \
+                        "${LAST_FAULT_MSG} Run 'server auto' to restore internet."
                     WARNED_FORCED_ON_OFFLINE=1
                 fi
             else
                 WARNED_FORCED_ON_OFFLINE=0
+                rm -f "$LAST_DIAG_FILE" 2>/dev/null || true
             fi
             ;;
         off)
@@ -1050,13 +1309,17 @@ while true; do
                 fi
 
                 if [ "$CURRENT_ROUTE" != "adguard" ]; then
-                    if [ -z "$CURRENT_ROUTE" ] || [ "$CONSECUTIVE_HEALTHY" -ge 2 ]; then
+                    # Require 3 healthy passes when recovering from fallback so half-dead links don't flap
+                    if [ -z "$CURRENT_ROUTE" ] || [ "$CONSECUTIVE_HEALTHY" -ge 3 ]; then
                         write_adguard_resolv "$ADGUARD_TAG" "AUTO - AdGuard Shield Active" "$VERIFIED_IP"
-                        echo "[sathwik-dnsd] 🛡️ AdGuard Server ($VERIFIED_IP) verified ONLINE (RFC 1035 NOERROR). Switched to AdGuard DNS."
+                        rm -f "$LAST_DIAG_FILE" 2>/dev/null || true
+                        BOOT_SILENT_NOTIFIED=0
+                        echo "[sathwik-dnsd] 🛡️ AdGuard Server ($VERIFIED_IP) verified ONLINE (${VERIFIED_MS} ms, RFC 1035 NOERROR). Switched to AdGuard DNS."
                         printf -v now '%(%s)T' -1
                         if [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]; then
-                            notify_desktop_users "normal" "AdGuard Shield Active" \
-                                "Connected to $VERIFIED_IP. All DNS queries are now filtered."
+                            notify_desktop_users "route" "security-high" "normal" \
+                                "Sathwik Server Mesh • Shield Active" \
+                                "Protected via ${VERIFIED_IP} (${VERIFIED_MS} ms). All DNS queries are filtered cleanly."
                             LAST_NOTIF_TIME=$now
                         fi
                     fi
@@ -1071,19 +1334,33 @@ while true; do
 
                 if [ "$CURRENT_ROUTE" != "fallback" ]; then
                     if [ "$CONSECUTIVE_FAILURE" -ge 2 ]; then
-                        local_reason=""
-                        [ -f "$LAST_STATUS_FILE" ] && IFS= read -r local_reason < "$LAST_STATUS_FILE" 2>/dev/null || true
+                        diagnose_adguard_fault
                         write_fallback_resolv "$FALLBACK_TAG" "AUTO - Server Offline Natural Fallback"
-                        echo "[sathwik-dnsd] ⚡ AdGuard ($ADGUARD_IPS) unreachable ($local_reason). Switched to Natural Fallback DNS."
+                        echo "[sathwik-dnsd] ⚡ Failover [${LAST_FAULT_CLASS}]: ${LAST_FAULT_MSG}"
                         printf -v now '%(%s)T' -1
-                        if [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]; then
-                            notify_desktop_users "normal" "Switched to Natural Fallback DNS" \
-                                "AdGuard server is offline. Internet remains active via fallback DNS."
+                        if [ $((now - DAEMON_START_TIME)) -lt "$BOOT_GRACE_SEC" ]; then
+                            # Suppress noisy popup while Wi-Fi & Tailscale are still connecting right after boot
+                            BOOT_SILENT_NOTIFIED=1
+                        elif [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]; then
+                            emit_fault_notification
                             LAST_NOTIF_TIME=$now
+                            BOOT_SILENT_NOTIFIED=0
                         fi
                     fi
-                elif [ "$CURRENT_HEADER" != "$FALLBACK_TAG" ]; then
-                    write_fallback_resolv "$FALLBACK_TAG" "AUTO - Server Offline Natural Fallback"
+                else
+                    if [ "$CURRENT_HEADER" != "$FALLBACK_TAG" ]; then
+                        write_fallback_resolv "$FALLBACK_TAG" "AUTO - Server Offline Natural Fallback"
+                    fi
+                    # If boot grace suppressed the initial alert and server stays dead past 25s, notify once cleanly
+                    if [ "$BOOT_SILENT_NOTIFIED" -eq 1 ]; then
+                        printf -v now '%(%s)T' -1
+                        if [ $((now - DAEMON_START_TIME)) -ge "$BOOT_GRACE_SEC" ]; then
+                            diagnose_adguard_fault
+                            BOOT_SILENT_NOTIFIED=0
+                            LAST_NOTIF_TIME=$now
+                            emit_fault_notification
+                        fi
+                    fi
                 fi
             fi
             ;;
@@ -1150,10 +1427,50 @@ open_browser_portal() {
 
 live_dns_verify() {
     if command -v python3 >/dev/null 2>&1 && [ -f "$PROBE_PY" ]; then
-        python3 "$PROBE_PY" --once "$ADGUARD_IPS" 2.0 2
+        python3 "$PROBE_PY" --once "$ADGUARD_IPS" 2.0 3
         return $?
     fi
     return 1
+}
+
+perform_doctor() {
+    echo -e "\n${BOLD}🩺 SATHWIK SERVER MESH — FAULT DIAGNOSTIC (v${MESHGUARD_VERSION})${NC}"
+    echo -e "${BOLD}Target Endpoint(s):${NC} $ADGUARD_IPS"
+    local diag_out d_class d_msg
+    diag_out=$(python3 "$PROBE_PY" --diagnose "$ADGUARD_IPS" 2>/dev/null || true)
+    d_class="${diag_out%%|*}"
+    d_msg="${diag_out#*|}"
+    case "$d_class" in
+        HEALTHY)
+            echo -e "${BOLD}Verdict:${NC}            ${GREEN}✓ HEALTHY${NC}"
+            echo -e "${BOLD}Details:${NC}            ${d_msg}"
+            return 0
+            ;;
+        SERVER_HALF_LOSS)
+            echo -e "${BOLD}Verdict:${NC}            ${YELLOW}⚠️ SERVER_HALF_LOSS (Extreme Jitter / Partial Replies)${NC}"
+            echo -e "${BOLD}Details:${NC}            ${d_msg}"
+            echo -e "${YELLOW}Advice: Server connection is half-alive / lossy. If frequent, contact developer Sathwik.${NC}"
+            return 1
+            ;;
+        SERVER_DNS_GLITCH)
+            echo -e "${BOLD}Verdict:${NC}            ${RED}⚠️ SERVER_DNS_GLITCH (Server Bug / App Fault)${NC}"
+            echo -e "${BOLD}Details:${NC}            ${d_msg}"
+            echo -e "${YELLOW}Advice: Server node IS reachable on the network, but AdGuard/DNS failed — contact developer Sathwik!${NC}"
+            return 1
+            ;;
+        CLIENT_OFFLINE)
+            echo -e "${BOLD}Verdict:${NC}            ${YELLOW}🔌 CLIENT_OFFLINE (Laptop Side)${NC}"
+            echo -e "${BOLD}Details:${NC}            ${d_msg}"
+            echo -e "${YELLOW}Advice: Check your Wi-Fi connection or run 'sudo server login'.${NC}"
+            return 1
+            ;;
+        *)
+            echo -e "${BOLD}Verdict:${NC}            ${RED}✗ SERVER_OFFLINE (Server Truly Unreachable)${NC}"
+            echo -e "${BOLD}Details:${NC}            ${d_msg:-AdGuard server did not respond on Tailscale or port 53.}"
+            echo -e "${YELLOW}Advice: AdGuard server is offline/rebooting or disconnected from Tailscale DERP.${NC}"
+            return 1
+            ;;
+    esac
 }
 
 _TS_LOGIN_LOG=""
@@ -1367,11 +1684,15 @@ show_status() {
     esac
 
     echo -ne "${BOLD}RFC 1035 DNS Probe:${NC} "
-    local probe_out
+    local probe_out last_diag=""
+    [ -f "$LAST_DIAG_FILE" ] && IFS= read -r last_diag < "$LAST_DIAG_FILE" 2>/dev/null || true
     if probe_out=$(live_dns_verify 2>/dev/null); then
         echo -e "${GREEN}✓ ${probe_out}${NC}"
     else
         echo -e "${RED}✗ ${probe_out:-OFFLINE} (Daemon: ${last_probe})${NC}"
+        if [ -n "$last_diag" ]; then
+            echo -e "${BOLD}Fault Diagnosis:${NC}    ${YELLOW}[${last_diag%%|*}] ${last_diag#*|}{NC}"
+        fi
     fi
 
     if [ "$route" = "adguard" ]; then
@@ -1385,7 +1706,7 @@ show_status() {
     echo -e "${BOLD}Active /etc/resolv.conf:${NC}"
     sed 's/^/  /' "$RESOLV_FILE" 2>/dev/null || true
     echo -e "${BOLD}==========================================================${NC}"
-    echo -e "Commands: ${CYAN}server on${NC} | ${CYAN}server off${NC} | ${CYAN}server auto${NC} | ${CYAN}server status${NC} | ${CYAN}server ip <ip>${NC}"
+    echo -e "Commands: ${CYAN}server on${NC} | ${CYAN}server off${NC} | ${CYAN}server auto${NC} | ${CYAN}server status${NC} | ${CYAN}server doctor${NC} | ${CYAN}server ip <ip>${NC}"
     echo -e "          ${CYAN}server update${NC} | ${CYAN}server verify${NC} | ${CYAN}server logs${NC} | ${CYAN}server login [--switch]${NC}\n"
 }
 
@@ -1510,6 +1831,9 @@ case "$CMD" in
     status|--status)
         show_status
         ;;
+    doctor|--doctor|diagnose|--diagnose)
+        perform_doctor
+        ;;
     logs|--logs)
         journalctl -u "$SERVICE_NAME" -n 40 --no-pager
         ;;
@@ -1606,6 +1930,7 @@ case "$CMD" in
         echo -e "${BOLD}Sathwik Server Mesh CLI (v${MESHGUARD_VERSION})${NC}"
         echo "Usage:"
         echo "  server status             Show live mesh, version & RFC 1035 DNS status"
+        echo "  server doctor             Diagnose Server Offline vs DNS Bug vs Client Wi-Fi"
         echo "  server on                 Force all DNS queries via $ADGUARD_IPS"
         echo "  server off                Bypass AdGuard server and use router/public DNS"
         echo "  server auto               Real-time adaptive failover (Default)"
@@ -1627,7 +1952,7 @@ mv -f "${CLI_BIN}.tmp.$$" "$CLI_BIN"
 sha256sum "$COMMON_LIB" "$PROBE_PY" "$DAEMON_BIN" "$CLI_BIN" > "$INSTALLED_MANIFEST"
 chmod 0644 "$INSTALLED_MANIFEST"
 chown root:root "$INSTALLED_MANIFEST" 2>/dev/null || true
-rm -f "$RUN_DIR/available_update" "$RUN_DIR/update_notified_"* 2>/dev/null || true
+rm -f "$RUN_DIR/available_update" "$RUN_DIR/update_notified_"* "$RUN_DIR/last_fault_diag" 2>/dev/null || true
 
 # ------------------------------------------------------------------------------
 # 7. CONFIGURE NETWORKMANAGER & SYSTEMD SERVICE UNIT
@@ -1672,7 +1997,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.1.0 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.2.0 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed

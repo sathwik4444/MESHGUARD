@@ -126,7 +126,8 @@ The installer creates the `server` command.
 
 | Command | Description |
 |---|---|
-| `server status` | Display installed version, update notice, daemon state, Tailscale status, DNS probe, and resolver. |
+| `server status` | Display installed version, update notice, daemon state, Tailscale status, DNS probe, fault hint, and resolver. |
+| `server doctor` | Run multi-layer fault diagnosis (`Server Offline` vs `Server DNS Glitch` vs `Half-Loss` vs `Client VPN`). |
 | `sudo server on` | Force DNS routing to the configured AdGuard endpoint(s). |
 | `sudo server off` | Force the fallback / normal DNS route. |
 | `sudo server auto` | Enable automatic failover and recovery. |
