@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.2.0)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.2.1)
 # Author: Sathwik Inteti (@sathwik4444) <sathwikinteti@gmail.com>
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -619,7 +619,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.2.0"
+MESHGUARD_VERSION="2.2.1"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -927,7 +927,7 @@ notify_single_uid() {
     id_file="${RUN_DIR}/notif_id_${slot}_${uid}"
     [ -f "$id_file" ] && IFS= read -r prev_id < "$id_file" 2>/dev/null || true
 
-    local -a ns_args=(-u "$urgency" -a "Sathwik Server Mesh" -i "$icon" -c "network")
+    local -a ns_args=(-u "$urgency" -a "Sathwik Server Mesh" -c "network")
     if [ -n "$prev_id" ] && [[ "$prev_id" =~ ^[0-9]+$ ]]; then
         ns_args+=(-p -r "$prev_id")
     else
@@ -950,7 +950,7 @@ notify_single_uid() {
         DISPLAY="${DISPLAY:-:0}" \
         WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
-        "${exec_cmd[@]}" notify-send -u "$urgency" -a "Sathwik Server Mesh" -i "$icon" "$title" "$body" >/dev/null 2>&1 || true
+        "${exec_cmd[@]}" notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
     fi
 
     if [ -n "$new_id" ] && [[ "$new_id" =~ ^[0-9]+$ ]]; then
@@ -1997,7 +1997,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.2.0 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.2.1 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed
