@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.0] - 2026-12-11
+
+### 🐛 Critical Fix: Coprocess Pipe Desync & Slow DERP Timeouts
+- **Sequence-Framed Coprocess Protocol (`REQ_SEQ`)**:
+  - *Root Cause:* Over remote Tailscale DERP relays (`~900ms–1000ms` latency spikes), `diagnose_targets` sequential checks could exceed Bash's 10s read timeout, dropping back to generic error text and leaving stale output unread in `DNS_WORKER`'s stdout pipe (causing pipe desynchronization).
+  - *Fix:* Framed all `PROBE` and `DIAG` exchanges with incrementing sequence IDs (`PROBE <seq>`, `DIAG <seq>`), added automatic worker respawn on timeout, parallelized diagnostic checks (`ThreadPoolExecutor`) so `DIAG` finishes in ~2–5s, and bumped UDP micro-probe timeout to `1.2s` to handle legitimate DERP relay latency.
+
+### 🧠 Added: Weak Client Internet Detection & Structured Event/Anomaly Logs
+- **`CLIENT_WEAK_INTERNET` Fault Classifier**:
+  - Client uplink probe now sends 3 fast parallel WAN checks to `1.1.1.1:53` (measuring packet loss and average latency), separating **dead laptop Wi-Fi (`CLIENT_OFFLINE`)**, **weak/congested laptop internet (`CLIENT_WEAK_INTERNET`, >=33% WAN loss or >=350ms avg)**, and **server-side issues (`SERVER_*`)** with tailored notifications.
+- **Bounded Event & Anomaly Logging (`/var/lib/sathwik-mesh/events.log`)**:
+  - Logs structured `FAILOVER`, `RECOVER`, `SWITCH`, and `ANOMALY` entries cleanly (auto-trims at 600 lines to keep disk usage tiny).
+  - Built-in sliding 15-minute anomaly detector (`FLAP_STORM` when `>= 4` failovers occur in 15m) pinpoints whether instability is caused by weak client Wi-Fi vs server/DERP drops.
+  - Upgraded `server logs` to show lifetime fault breakdown counts, structured event history, and recent systemd journal entries (`server logs --raw` for full journal).
+
+---
+
 ## [2.2.1] - 2026-11-27
 
 ### 🎨 UI & Notifications

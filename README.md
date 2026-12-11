@@ -135,7 +135,7 @@ The installer creates the `server` command.
 | `server check-update` | Check pinned GitHub repo (`sathwik4444/MESHGUARD`) for newer version. |
 | `sudo server update` | Download, verify SHA-256 checksum, and safely upgrade in-place (preserves custom IP & Tailscale login). |
 | `server verify` | Verify local binaries against `/var/lib/sathwik-mesh/installed.sha256` and root ownership. |
-| `server logs` | Inspect the latest `sathwik-dnsd` daemon journal entries. |
+| `server logs [--raw]` | Show lifetime fault summary, `/var/lib/sathwik-mesh/events.log`, and recent daemon logs (`--raw` for full journal). |
 | `sudo server login [--switch]` | Authenticate Tailscale (use `--switch` to switch Tailscale accounts). |
 | `sudo server uninstall` | Remove the MESHGUARD daemon and CLI and attempt to restore the saved resolver configuration. |
 

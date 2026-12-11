@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.2.1)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.3.0)
 # Author: Sathwik Inteti (@sathwik4444) <sathwikinteti@gmail.com>
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -277,6 +277,7 @@ import struct
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 DNS_PORT = int(os.environ.get("MESHGUARD_DNS_PORT", "53"))
 UI_PORT = int(os.environ.get("MESHGUARD_UI_PORT", "8084"))
@@ -436,7 +437,7 @@ def probe_targets(ips_csv: str, timeout_s: float = 2.0, retries: int = 2):
     return False, last_ip, 0, 0, last_reason
 
 
-def check_client_uplink() -> tuple[bool, str]:
+def check_client_uplink() -> tuple[str, str]:
     # Skip Tailscale CLI requirement cleanly in non-Tailscale loopback test harnesses
     ts_bin = shutil.which("tailscale")
     if ts_bin and os.environ.get("MESHGUARD_SKIP_TS_CLI", "0") != "1":
@@ -445,17 +446,42 @@ def check_client_uplink() -> tuple[bool, str]:
                 [ts_bin, "ip", "-4"], stderr=subprocess.DEVNULL, timeout=1.5
             ).decode("utf-8", errors="replace").strip()
             if not out:
-                return False, "Tailscale VPN is logged out or disconnected on this laptop."
+                return "CLIENT_OFFLINE", "Tailscale VPN is logged out or disconnected on this laptop."
         except Exception:
-            return False, "Tailscale daemon (tailscaled) is not responding on this laptop."
+            return "CLIENT_OFFLINE", "Tailscale daemon (tailscaled) is not responding on this laptop."
 
     if INTERNET_PORT > 0:
-        ok, _, _, _ = udp_probe_once(INTERNET_HOST, 1.5, INTERNET_PORT)
-        if not ok:
-            ok_fb, _, _, _ = udp_probe_once("8.8.8.8", 1.5, 53)
-            if not ok_fb:
-                return False, "Laptop has no internet uplink (Wi-Fi/router offline)."
-    return True, "ok"
+        # Measure 3 fast parallel WAN DNS probes to separate dead Wi-Fi vs weak/lossy client internet
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            futs = [ex.submit(udp_probe_once, INTERNET_HOST, 1.2, INTERNET_PORT) for _ in range(3)]
+            results = [f.result() for f in futs]
+
+        ok_times = [ms for ok, ms, _, _ in results if ok]
+        if not ok_times:
+            # Try secondary public DNS only when checking real internet
+            if INTERNET_HOST == "1.1.1.1":
+                ok_fb, fb_ms, _, _ = udp_probe_once("8.8.8.8", 1.2, 53)
+                if ok_fb:
+                    return (
+                        "CLIENT_WEAK_INTERNET",
+                        f"Your laptop internet is unstable (1.1.1.1 timed out; 8.8.8.8 responded in {fb_ms}ms).",
+                    )
+            return "CLIENT_OFFLINE", "Laptop has no internet uplink (Wi-Fi/router offline)."
+
+        ok_cnt = len(ok_times)
+        avg_ms = int(sum(ok_times) / ok_cnt)
+        if ok_cnt < 3:
+            loss_pct = int(((3 - ok_cnt) / 3) * 100)
+            return (
+                "CLIENT_WEAK_INTERNET",
+                f"Your laptop internet is weak/unstable ({ok_cnt}/3 WAN replies, {loss_pct}% packet loss to {INTERNET_HOST}).",
+            )
+        if avg_ms >= 350:
+            return (
+                "CLIENT_WEAK_INTERNET",
+                f"Your laptop internet has severe latency ({avg_ms}ms avg to {INTERNET_HOST}), slowing Tailscale.",
+            )
+    return "OK", "ok"
 
 
 def check_tailscale_peer_ping(target_ip: str) -> bool:
@@ -467,7 +493,7 @@ def check_tailscale_peer_ping(target_ip: str) -> bool:
             [ts_bin, "ping", "--c", "1", "--timeout", "1.8s", target_ip],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=2.5,
+            timeout=2.3,
         )
         return res.returncode == 0
     except Exception:
@@ -479,9 +505,9 @@ def diagnose_targets(ips_csv: str):
     if not ips:
         return "CLIENT_OFFLINE", "No target AdGuard IP configured."
 
-    client_ok, client_msg = check_client_uplink()
-    if not client_ok:
-        return "CLIENT_OFFLINE", client_msg
+    uplink_status, uplink_msg = check_client_uplink()
+    if uplink_status != "OK":
+        return uplink_status, uplink_msg
 
     target_ip = ips[0]
     ok_times = []
@@ -491,8 +517,9 @@ def diagnose_targets(ips_csv: str):
         "SHORT_HEADER", "BAD_QUESTION", "BAD_ANSWER_HDR", "TRUNCATED_RDATA",
     }
 
+    # 1.2s timeout accommodates legitimate ~900-1000ms DERP relay RTTs
     for i in range(4):
-        ok, ms, _, reason = udp_probe_once(target_ip, 0.9, DNS_PORT)
+        ok, ms, _, reason = udp_probe_once(target_ip, 1.2, DNS_PORT)
         if ok:
             ok_times.append(ms)
         else:
@@ -523,12 +550,21 @@ def diagnose_targets(ips_csv: str):
             f"Server {target_ip} replied with invalid DNS ({last_reason}) — server-side AdGuard/upstream fault.",
         )
 
+    # Run TCP:53, UI:8084, and Tailscale ping IN PARALLEL (~2.3s worst case, well inside daemon timeout)
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        fut_tcp = ex.submit(tcp_dns_probe, target_ip, 1.5, DNS_PORT)
+        fut_ui = ex.submit(tcp_port_open, target_ip, UI_PORT, 1.2)
+        fut_ts = ex.submit(check_tailscale_peer_ping, target_ip)
+        tcp_ok = fut_tcp.result()
+        ui_ok = fut_ui.result()
+        ts_ok = fut_ts.result()
+
     proofs = []
-    if tcp_dns_probe(target_ip, 1.5, DNS_PORT):
+    if tcp_ok:
         proofs.append(f"TCP:{DNS_PORT} OK")
-    if tcp_port_open(target_ip, UI_PORT, 1.0):
+    if ui_ok:
         proofs.append(f"UI:{UI_PORT} OPEN")
-    if check_tailscale_peer_ping(target_ip):
+    if ts_ok:
         proofs.append("Tailscale pong OK")
 
     if proofs:
@@ -565,20 +601,38 @@ def run_daemon():
         parts = line.strip().split()
         if not parts:
             continue
-        if parts[0] == "DIAG":
-            ips_csv = parts[1] if len(parts) > 1 else "100.102.245.39"
+        cmd = parts[0]
+        if cmd == "DIAG":
+            # Framed: DIAG <seq> <ips_csv> | Legacy: DIAG <ips_csv>
+            if len(parts) >= 3 and parts[1].isdigit():
+                seq, ips_csv = parts[1], parts[2]
+                prefix = f"DIAG {seq} "
+            else:
+                ips_csv = parts[1] if len(parts) > 1 else "100.102.245.39"
+                prefix = "DIAG "
             fclass, fmsg = diagnose_targets(ips_csv)
             clean_msg = fmsg.replace("|", "/").replace("\n", " ")
-            print(f"DIAG {fclass}|{clean_msg}", flush=True)
+            print(f"{prefix}{fclass}|{clean_msg}", flush=True)
             continue
-        ips_csv = parts[0]
-        timeout_s = float(parts[1]) if len(parts) > 1 else 2.0
-        retries = int(parts[2]) if len(parts) > 2 else 2
+
+        if cmd == "PROBE":
+            # Framed: PROBE <seq> <ips_csv> <timeout_s> <retries>
+            seq = parts[1] if len(parts) > 1 else "0"
+            ips_csv = parts[2] if len(parts) > 2 else "100.102.245.39"
+            timeout_s = float(parts[3]) if len(parts) > 3 else 2.0
+            retries = int(parts[4]) if len(parts) > 4 else 2
+            prefix = f"PROBE {seq} "
+        else:
+            ips_csv = parts[0]
+            timeout_s = float(parts[1]) if len(parts) > 1 else 2.0
+            retries = int(parts[2]) if len(parts) > 2 else 2
+            prefix = ""
+
         ok, ip, ms, _, reason = probe_targets(ips_csv, timeout_s, retries)
         if ok:
-            print(f"OK {ip} {ms} {reason}", flush=True)
+            print(f"{prefix}OK {ip} {ms} {reason}", flush=True)
         else:
-            print(f"FAIL {ip} 0 {reason}", flush=True)
+            print(f"{prefix}FAIL {ip} 0 {reason}", flush=True)
 
 
 if __name__ == "__main__":
@@ -619,7 +673,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.2.1"
+MESHGUARD_VERSION="2.3.0"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -630,6 +684,8 @@ MODE_FILE="$STATE_DIR/mode"
 BACKUP_DIR="$STATE_DIR/resolver-backup"
 # shellcheck disable=SC2034
 INSTALLED_MANIFEST="$STATE_DIR/installed.sha256"
+# shellcheck disable=SC2034
+EVENTS_LOG_FILE="$STATE_DIR/events.log"
 INSTALL_DIR="/usr/local/lib/sathwik-mesh"
 PROBE_PY="$INSTALL_DIR/dns_probe.py"
 NM_CONF_FILE="/etc/NetworkManager/conf.d/99-sathwik-dns.conf"
@@ -662,6 +718,36 @@ FORCED_OFF_TAG="# SATHWIK-MESH:FORCED-OFF"
 
 ensure_run_dir() {
     install -d -m 0755 -o root -g root "$RUN_DIR" 2>/dev/null || mkdir -p "$RUN_DIR" 2>/dev/null || true
+}
+
+log_mesh_event() {
+    # Bounded persistent event log (auto-trims at 600 lines -> keeps latest 450)
+    local kind="$1"
+    local fault_class="$2"
+    local target_ip="$3"
+    local ms="${4:-0}"
+    local detail="${5:-}"
+    local ts=""
+    printf -v ts '%(%Y-%m-%dT%H:%M:%S%z)T' -1
+    detail="${detail//|//}"
+    install -d -m 0755 -o root -g root "$STATE_DIR" 2>/dev/null || mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf "%s | %s | %s | %s | %sms | %s\n" \
+        "$ts" "$kind" "$fault_class" "$target_ip" "$ms" "$detail" >> "$EVENTS_LOG_FILE" 2>/dev/null || return 0
+    chmod 0644 "$EVENTS_LOG_FILE" 2>/dev/null || true
+
+    local lines_cnt=0
+    if [ -f "$EVENTS_LOG_FILE" ]; then
+        lines_cnt=$(wc -l < "$EVENTS_LOG_FILE" 2>/dev/null || echo 0)
+        if [ "$lines_cnt" -gt 600 ]; then
+            local tmp_log
+            umask 022
+            tmp_log=$(mktemp "${STATE_DIR}/.events.tmp.XXXXXXXXXX" 2>/dev/null || true)
+            if [ -n "$tmp_log" ]; then
+                tail -n 450 "$EVENTS_LOG_FILE" > "$tmp_log" 2>/dev/null && mv -f "$tmp_log" "$EVENTS_LOG_FILE"
+                chmod 0644 "$EVENTS_LOG_FILE" 2>/dev/null || true
+            fi
+        fi
+    fi
 }
 
 version_gt() {
@@ -1135,6 +1221,54 @@ probe_adguard_fallback() {
 
 VERIFIED_IP=""
 VERIFIED_MS="0"
+COPROC_REQ_SEQ=0
+
+reset_py_coproc() {
+    if [ -n "${COPROC_PID:-}" ]; then
+        kill "$COPROC_PID" 2>/dev/null || true
+    fi
+    COPROC_PID=""
+    USE_PY_COPROC=0
+}
+
+coproc_exchange() {
+    # Framed request/response with sequence ID — immune to stale-pipe desync
+    local cmd_verb="$1"
+    local args="$2"
+    local read_budget="$3"
+
+    if [ "$USE_PY_COPROC" -ne 1 ] || ! kill -0 "${COPROC_PID:-0}" 2>/dev/null; then
+        start_py_coproc
+    fi
+    [ "$USE_PY_COPROC" -eq 1 ] && kill -0 "${COPROC_PID:-0}" 2>/dev/null || return 1
+
+    COPROC_REQ_SEQ=$((COPROC_REQ_SEQ + 1))
+    local seq="$COPROC_REQ_SEQ"
+    local expected_prefix="${cmd_verb} ${seq} "
+
+    if ! printf "%s %s %s\n" "$cmd_verb" "$seq" "$args" >&"${DNS_WORKER[1]}" 2>/dev/null; then
+        reset_py_coproc
+        return 1
+    fi
+
+    local line="" tries=0
+    while [ "$tries" -lt 4 ]; do
+        if IFS= read -r -t "$read_budget" -u "${DNS_WORKER[0]}" line 2>/dev/null; then
+            if [[ "$line" == "${expected_prefix}"* ]]; then
+                COPROC_REPLY="${line#"$expected_prefix"}"
+                return 0
+            fi
+            tries=$((tries + 1))
+        else
+            # Timed out waiting for coprocess -> terminate & respawn cleanly so pipe never desyncs
+            reset_py_coproc
+            return 1
+        fi
+    done
+    reset_py_coproc
+    return 1
+}
+
 probe_adguard() {
     local timeout_sec="${1:-2.0}"
     local retries="${2:-2}"
@@ -1143,31 +1277,24 @@ probe_adguard() {
     IFS=',' read -ra ips_arr <<< "$ADGUARD_IPS"
     local num_ips="${#ips_arr[@]}"
     [ "$num_ips" -lt 1 ] && num_ips=1
-    local read_budget=$(( ((${int_timeout:-2} * retries) + 1) * num_ips + 3 ))
+    local read_budget=$(( ((${int_timeout:-2} * retries) + 1) * num_ips + 4 ))
 
-    if [ "$USE_PY_COPROC" -eq 1 ]; then
-        if ! kill -0 "$COPROC_PID" 2>/dev/null; then
-            start_py_coproc
-        fi
-        if kill -0 "$COPROC_PID" 2>/dev/null; then
-            local result=""
-            if printf "%s %s %s\n" "$ADGUARD_IPS" "$timeout_sec" "$retries" >&"${DNS_WORKER[1]}" 2>/dev/null; then
-                if IFS= read -r -t "$read_budget" -u "${DNS_WORKER[0]}" result 2>/dev/null; then
-                    ensure_run_dir
-                    local r_status="" r_ip="" r_ms="0" r_reason=""
-                    read -r r_status r_ip r_ms r_reason <<< "$result"
-                    printf "%s %s %s (%s)\n" "$r_status" "$r_ms" "$r_reason" "$r_ip" > "$LAST_STATUS_FILE"
-                    chmod 0644 "$LAST_STATUS_FILE" 2>/dev/null || true
-                    if [ "$r_status" = "OK" ]; then
-                        VERIFIED_IP="$r_ip"
-                        VERIFIED_MS="$r_ms"
-                        return 0
-                    else
-                        VERIFIED_IP=""
-                        VERIFIED_MS="0"
-                        return 1
-                    fi
-                fi
+    local COPROC_REPLY=""
+    if command -v python3 >/dev/null 2>&1 && [ -f "$PROBE_PY" ]; then
+        if coproc_exchange "PROBE" "$ADGUARD_IPS $timeout_sec $retries" "$read_budget"; then
+            ensure_run_dir
+            local r_status="" r_ip="" r_ms="0" r_reason=""
+            read -r r_status r_ip r_ms r_reason <<< "$COPROC_REPLY"
+            printf "%s %s %s (%s)\n" "$r_status" "$r_ms" "$r_reason" "$r_ip" > "$LAST_STATUS_FILE"
+            chmod 0644 "$LAST_STATUS_FILE" 2>/dev/null || true
+            if [ "$r_status" = "OK" ]; then
+                VERIFIED_IP="$r_ip"
+                VERIFIED_MS="$r_ms"
+                return 0
+            else
+                VERIFIED_IP=""
+                VERIFIED_MS="0"
+                return 1
             fi
         fi
     fi
@@ -1181,21 +1308,12 @@ diagnose_adguard_fault() {
     LAST_FAULT_CLASS="SERVER_OFFLINE"
     LAST_FAULT_MSG="AdGuard server ($ADGUARD_IPS) is unreachable."
 
-    if [ "$USE_PY_COPROC" -eq 1 ]; then
-        if ! kill -0 "$COPROC_PID" 2>/dev/null; then
-            start_py_coproc
-        fi
-        if kill -0 "$COPROC_PID" 2>/dev/null; then
-            local dline=""
-            if printf "DIAG %s\n" "$ADGUARD_IPS" >&"${DNS_WORKER[1]}" 2>/dev/null; then
-                if IFS= read -r -t 10 -u "${DNS_WORKER[0]}" dline 2>/dev/null; then
-                    if [[ "$dline" == DIAG\ * ]]; then
-                        local payload="${dline#DIAG }"
-                        LAST_FAULT_CLASS="${payload%%|*}"
-                        LAST_FAULT_MSG="${payload#*|}"
-                    fi
-                fi
-            fi
+    local COPROC_REPLY=""
+    if command -v python3 >/dev/null 2>&1 && [ -f "$PROBE_PY" ]; then
+        # Parallel Python diagnose finishes in <= 5s; allow 15s read budget cleanly
+        if coproc_exchange "DIAG" "$ADGUARD_IPS" 15; then
+            LAST_FAULT_CLASS="${COPROC_REPLY%%|*}"
+            LAST_FAULT_MSG="${COPROC_REPLY#*|}"
         fi
     fi
 
@@ -1234,6 +1352,11 @@ emit_fault_notification() {
                 "Sathwik Server Mesh • Unstable Server Link" \
                 "${LAST_FAULT_MSG} Fallback DNS active to keep browsing smooth — contact developer if persistent."
             ;;
+        CLIENT_WEAK_INTERNET)
+            notify_desktop_users "route" "network-wireless" "normal" \
+                "Sathwik Server Mesh • Weak Laptop Internet" \
+                "${LAST_FAULT_MSG} Using local fallback DNS until your Wi-Fi stabilizes."
+            ;;
         CLIENT_OFFLINE)
             notify_desktop_users "route" "network-vpn" "normal" \
                 "Sathwik Server Mesh • Laptop VPN Offline" \
@@ -1245,6 +1368,50 @@ emit_fault_notification() {
                 "${LAST_FAULT_MSG} Internet stays active via natural fallback DNS."
             ;;
     esac
+}
+
+FAILOVER_HISTORY=()
+LAST_ANOMALY_NOTIF=0
+ANOMALY_WINDOW_SEC=900
+ANOMALY_THRESHOLD=4
+ANOMALY_COOLDOWN=1800
+
+record_failover_anomaly() {
+    local now="$1"
+    local fault_class="$2"
+    FAILOVER_HISTORY+=("${now}:${fault_class}")
+
+    local -a kept=()
+    local entry ts fc client_cnt=0 server_cnt=0
+    for entry in "${FAILOVER_HISTORY[@]}"; do
+        ts="${entry%%:*}"
+        fc="${entry#*:}"
+        if [ $((now - ts)) -le "$ANOMALY_WINDOW_SEC" ]; then
+            kept+=("$entry")
+            case "$fc" in
+                CLIENT_*) client_cnt=$((client_cnt + 1)) ;;
+                *) server_cnt=$((server_cnt + 1)) ;;
+            esac
+        fi
+    done
+    FAILOVER_HISTORY=("${kept[@]}")
+
+    local total="${#FAILOVER_HISTORY[@]}"
+    if [ "$total" -ge "$ANOMALY_THRESHOLD" ] && [ $((now - LAST_ANOMALY_NOTIF)) -ge "$ANOMALY_COOLDOWN" ]; then
+        LAST_ANOMALY_NOTIF=$now
+        local cause_hint="Mixed network instability"
+        if [ "$client_cnt" -gt "$server_cnt" ]; then
+            cause_hint="Repeated weak laptop Wi-Fi/internet drops ($client_cnt/$total events)"
+        elif [ "$server_cnt" -gt 0 ]; then
+            cause_hint="Repeated AdGuard server or DERP relay drops ($server_cnt/$total events)"
+        fi
+        local amsg="${total} failovers in 15m — ${cause_hint}. Run 'server logs' to inspect."
+        echo "[sathwik-dnsd] 🚨 ANOMALY [FLAP_STORM]: ${amsg}"
+        log_mesh_event "ANOMALY" "FLAP_STORM" "$PRIMARY_ADGUARD_IP" "0" "$amsg"
+        notify_desktop_users "anomaly" "dialog-warning" "normal" \
+            "Sathwik Server Mesh • Connection Anomaly" \
+            "$amsg"
+    fi
 }
 
 CONSECUTIVE_HEALTHY=0
@@ -1315,6 +1482,7 @@ while true; do
                         rm -f "$LAST_DIAG_FILE" 2>/dev/null || true
                         BOOT_SILENT_NOTIFIED=0
                         echo "[sathwik-dnsd] 🛡️ AdGuard Server ($VERIFIED_IP) verified ONLINE (${VERIFIED_MS} ms, RFC 1035 NOERROR). Switched to AdGuard DNS."
+                        log_mesh_event "RECOVER" "HEALTHY" "$VERIFIED_IP" "${VERIFIED_MS:-0}" "Restored AdGuard Shield"
                         printf -v now '%(%s)T' -1
                         if [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]; then
                             notify_desktop_users "route" "security-high" "normal" \
@@ -1326,6 +1494,7 @@ while true; do
                 elif [ "$CURRENT_HEADER" != "$ADGUARD_TAG" ] || { [ -n "$CURRENT_SERVER" ] && [ "$CURRENT_SERVER" != "$VERIFIED_IP" ]; }; then
                     write_adguard_resolv "$ADGUARD_TAG" "AUTO - AdGuard Shield Active" "$VERIFIED_IP"
                     echo "[sathwik-dnsd] 🔄 Switched active AdGuard endpoint to $VERIFIED_IP."
+                    log_mesh_event "SWITCH" "ENDPOINT_FAILOVER" "$VERIFIED_IP" "${VERIFIED_MS:-0}" "Switched active AdGuard endpoint"
                 fi
             else
                 CONSECUTIVE_HEALTHY=0
@@ -1337,7 +1506,9 @@ while true; do
                         diagnose_adguard_fault
                         write_fallback_resolv "$FALLBACK_TAG" "AUTO - Server Offline Natural Fallback"
                         echo "[sathwik-dnsd] ⚡ Failover [${LAST_FAULT_CLASS}]: ${LAST_FAULT_MSG}"
+                        log_mesh_event "FAILOVER" "$LAST_FAULT_CLASS" "$PRIMARY_ADGUARD_IP" "0" "$LAST_FAULT_MSG"
                         printf -v now '%(%s)T' -1
+                        record_failover_anomaly "$now" "$LAST_FAULT_CLASS"
                         if [ $((now - DAEMON_START_TIME)) -lt "$BOOT_GRACE_SEC" ]; then
                             # Suppress noisy popup while Wi-Fi & Tailscale are still connecting right after boot
                             BOOT_SILENT_NOTIFIED=1
@@ -1456,6 +1627,12 @@ perform_doctor() {
             echo -e "${BOLD}Verdict:${NC}            ${RED}⚠️ SERVER_DNS_GLITCH (Server Bug / App Fault)${NC}"
             echo -e "${BOLD}Details:${NC}            ${d_msg}"
             echo -e "${YELLOW}Advice: Server node IS reachable on the network, but AdGuard/DNS failed — contact developer Sathwik!${NC}"
+            return 1
+            ;;
+        CLIENT_WEAK_INTERNET)
+            echo -e "${BOLD}Verdict:${NC}            ${YELLOW}📶 CLIENT_WEAK_INTERNET (Your Laptop Wi-Fi / ISP Is Weak)${NC}"
+            echo -e "${BOLD}Details:${NC}            ${d_msg}"
+            echo -e "${YELLOW}Advice: Your own internet/Wi-Fi is dropping or lagging, causing Tailscale timeouts.${NC}"
             return 1
             ;;
         CLIENT_OFFLINE)
@@ -1827,6 +2004,36 @@ perform_secure_update() {
     exec bash -c 'rc=0; bash "$1" || rc=$?; rm -f -- "$1"; exit "$rc"' _ "$tmp_script"
 }
 
+perform_logs() {
+    local subflag="${1:-}"
+    if [ "$subflag" = "--raw" ] || [ "$subflag" = "-r" ]; then
+        journalctl -u "$SERVICE_NAME" -n 60 --no-pager
+        return 0
+    fi
+
+    echo -e "\n${BOLD}📜 SATHWIK SERVER MESH — EVENT & ANOMALY LOGS (v${MESHGUARD_VERSION})${NC}"
+    if [ -f "$EVENTS_LOG_FILE" ] && [ -s "$EVENTS_LOG_FILE" ]; then
+        local c_srv c_weak c_half c_glitch c_client_off c_rec c_anom
+        c_srv=$(grep -c "| FAILOVER | SERVER_OFFLINE |" "$EVENTS_LOG_FILE" 2>/dev/null || true)
+        c_weak=$(grep -c "| FAILOVER | CLIENT_WEAK_INTERNET |" "$EVENTS_LOG_FILE" 2>/dev/null || true)
+        c_half=$(grep -c "| FAILOVER | SERVER_HALF_LOSS |" "$EVENTS_LOG_FILE" 2>/dev/null || true)
+        c_glitch=$(grep -c "| FAILOVER | SERVER_DNS_GLITCH |" "$EVENTS_LOG_FILE" 2>/dev/null || true)
+        c_client_off=$(grep -c "| FAILOVER | CLIENT_OFFLINE |" "$EVENTS_LOG_FILE" 2>/dev/null || true)
+        c_rec=$(grep -c "| RECOVER |" "$EVENTS_LOG_FILE" 2>/dev/null || true)
+        c_anom=$(grep -c "| ANOMALY |" "$EVENTS_LOG_FILE" 2>/dev/null || true)
+
+        echo -e "${BOLD}Lifetime Summary:${NC}   ${RED}Server Offline=${c_srv}${NC} | ${YELLOW}Weak Client Net=${c_weak}${NC} | ${YELLOW}Half-Loss=${c_half}${NC} | ${RED}DNS Glitch=${c_glitch}${NC} | ${CYAN}VPN Off=${c_client_off}${NC} | ${GREEN}Recoveries=${c_rec}${NC} | ${RED}Anomalies=${c_anom}${NC}"
+        echo -e "\n${BOLD}Recent Structured Events ($EVENTS_LOG_FILE):${NC}"
+        tail -n 20 "$EVENTS_LOG_FILE" | sed 's/^/  /'
+    else
+        echo -e "${YELLOW}No failover/anomaly events recorded in $EVENTS_LOG_FILE yet (connection stable!).${NC}"
+    fi
+
+    echo -e "\n${BOLD}Recent Systemd Journal (use 'server logs --raw' for 60 lines):${NC}"
+    journalctl -u "$SERVICE_NAME" -n 10 --no-pager | sed 's/^/  /'
+    echo ""
+}
+
 case "$CMD" in
     status|--status)
         show_status
@@ -1835,7 +2042,7 @@ case "$CMD" in
         perform_doctor
         ;;
     logs|--logs)
-        journalctl -u "$SERVICE_NAME" -n 40 --no-pager
+        perform_logs "${2:-}"
         ;;
     check-update|--check-update)
         perform_check_update
@@ -1997,7 +2204,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.2.1 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.3.0 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed
