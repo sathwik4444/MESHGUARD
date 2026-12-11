@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.3.0)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.4.0)
 # Author: Sathwik Inteti (@sathwik4444) <sathwikinteti@gmail.com>
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -36,6 +36,7 @@ fi
 INSTALL_DIR="/usr/local/lib/sathwik-mesh"
 COMMON_LIB="$INSTALL_DIR/common.sh"
 PROBE_PY="$INSTALL_DIR/dns_probe.py"
+NOTIFY_ACTION_BIN="$INSTALL_DIR/notify_action.sh"
 DAEMON_BIN="$INSTALL_DIR/sathwik-dnsd"
 CLI_BIN="/usr/local/bin/server"
 SERVICE_FILE="/etc/systemd/system/sathwik-dnsd.service"
@@ -673,7 +674,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.3.0"
+MESHGUARD_VERSION="2.4.0"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -688,6 +689,8 @@ INSTALLED_MANIFEST="$STATE_DIR/installed.sha256"
 EVENTS_LOG_FILE="$STATE_DIR/events.log"
 INSTALL_DIR="/usr/local/lib/sathwik-mesh"
 PROBE_PY="$INSTALL_DIR/dns_probe.py"
+# shellcheck disable=SC2034
+NOTIFY_ACTION_BIN="$INSTALL_DIR/notify_action.sh"
 NM_CONF_FILE="/etc/NetworkManager/conf.d/99-sathwik-dns.conf"
 SERVICE_NAME="sathwik-dnsd.service"
 
@@ -953,6 +956,177 @@ chown root:root "${COMMON_LIB}.tmp.$$" 2>/dev/null || true
 mv -f "${COMMON_LIB}.tmp.$$" "$COMMON_LIB"
 
 # ------------------------------------------------------------------------------
+# 4B. WRITE INTERACTIVE NOTIFICATION ACTION HANDLER (notify_action.sh)
+# ------------------------------------------------------------------------------
+cat << 'EOF_NOTIFY' > "${NOTIFY_ACTION_BIN}.tmp.$$"
+#!/usr/bin/env bash
+# Interactive desktop notification dispatcher executed inside user's systemd --user session.
+# Handles click actions ("default", "update", "status", "doctor") without blocking sathwik-dnsd.
+
+set -uo pipefail
+
+SLOT="${1:-route}"
+URGENCY="${2:-normal}"
+TITLE="${3:-Sathwik Server Mesh}"
+BODY="${4:-}"
+
+command -v notify-send >/dev/null 2>&1 || exit 0
+
+USER_RUN="${XDG_RUNTIME_DIR:-/tmp}"
+PID_FILE="${USER_RUN}/meshguard_notif_${SLOT}.pid"
+ID_FILE="${USER_RUN}/meshguard_notif_${SLOT}.id"
+
+# Cancel any previous waiting notification helper for this same slot
+if [ -f "$PID_FILE" ]; then
+    IFS= read -r old_pids < "$PID_FILE" 2>/dev/null || true
+    old_self="${old_pids%%:*}"
+    old_ns="${old_pids#*:}"
+    [ -n "$old_ns" ] && [ "$old_ns" != "$old_self" ] && kill "$old_ns" 2>/dev/null || true
+    [ -n "$old_self" ] && [ "$old_self" != "$$" ] && kill "$old_self" 2>/dev/null || true
+fi
+
+NS_PID=""
+cleanup_ns() {
+    [ -n "${NS_PID:-}" ] && kill "$NS_PID" 2>/dev/null || true
+}
+trap cleanup_ns EXIT INT TERM
+
+PREV_ID=""
+[ -f "$ID_FILE" ] && IFS= read -r PREV_ID < "$ID_FILE" 2>/dev/null || true
+
+NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "network" -p)
+if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
+    NS_ARGS+=(-r "$PREV_ID")
+fi
+
+if [ "$SLOT" = "update" ]; then
+    NS_ARGS+=(-A "default=Run sudo server update" -A "update=Update Now")
+else
+    NS_ARGS+=(-A "default=Open Status Terminal" -A "status=Server Status" -A "doctor=Run Doctor")
+fi
+
+launch_terminal_action() {
+    local mode="$1"
+    local term_script
+    umask 077
+    term_script=$(mktemp "${USER_RUN}/meshguard-term.XXXXXXXXXX.sh") || exit 1
+
+    cat << 'EOF_TERM_HDR' > "$term_script"
+#!/usr/bin/env bash
+rm -f -- "$0" 2>/dev/null || true
+clear 2>/dev/null || true
+printf "\033[1;36m"
+cat << 'BANNER'
+╔══════════════════════════════════════════════════════════════╗
+║             🛡️  MESHGUARD — SATHWIK SERVER MESH              ║
+║         Thank you for using MESHGUARD DNS Failover!          ║
+║      Engineered by Sathwik Inteti (github.com/sathwik4444)   ║
+╚══════════════════════════════════════════════════════════════╝
+BANNER
+printf "\033[0m\n"
+EOF_TERM_HDR
+
+    case "$mode" in
+        update)
+            cat << 'EOF_TERM_UPD' >> "$term_script"
+printf "\033[1;33m⬆️  Starting SHA-256 verified update (sudo server update)...\033[0m\n\n"
+sudo server update || true
+printf "\n\033[0;32m✓ Done! Press Ctrl+D or close this window when finished.\033[0m\n"
+exec "${SHELL:-/bin/bash}" -i
+EOF_TERM_UPD
+            ;;
+        doctor)
+            cat << 'EOF_TERM_DOC' >> "$term_script"
+server doctor || true
+server status || true
+exec "${SHELL:-/bin/bash}" -i
+EOF_TERM_DOC
+            ;;
+        *)
+            cat << 'EOF_TERM_STA' >> "$term_script"
+server status || true
+exec "${SHELL:-/bin/bash}" -i
+EOF_TERM_STA
+            ;;
+    esac
+    chmod 0700 "$term_script"
+
+    if command -v kgx >/dev/null 2>&1; then
+        exec kgx -T "Sathwik Server Mesh" -e "$term_script"
+    elif command -v ptyxis >/dev/null 2>&1; then
+        exec ptyxis -- "$term_script"
+    elif command -v gnome-terminal >/dev/null 2>&1; then
+        exec gnome-terminal --title="Sathwik Server Mesh" -- "$term_script"
+    elif command -v konsole >/dev/null 2>&1; then
+        exec konsole -e "$term_script"
+    elif command -v xfce4-terminal >/dev/null 2>&1; then
+        exec xfce4-terminal -T "Sathwik Server Mesh" -e "$term_script"
+    elif command -v kitty >/dev/null 2>&1; then
+        exec kitty --title "Sathwik Server Mesh" "$term_script"
+    elif command -v alacritty >/dev/null 2>&1; then
+        exec alacritty -T "Sathwik Server Mesh" -e "$term_script"
+    elif command -v wezterm >/dev/null 2>&1; then
+        exec wezterm start -- "$term_script"
+    elif command -v foot >/dev/null 2>&1; then
+        exec foot "$term_script"
+    elif command -v xterm >/dev/null 2>&1; then
+        exec xterm -T "Sathwik Server Mesh" -e "$term_script"
+    elif command -v x-terminal-emulator >/dev/null 2>&1; then
+        exec x-terminal-emulator -e "$term_script"
+    else
+        rm -f -- "$term_script"
+        exit 1
+    fi
+}
+
+coproc NS_PROC {
+    exec notify-send "${NS_ARGS[@]}" "$TITLE" "$BODY" 2>/dev/null
+}
+NS_PID=$!
+printf "%s:%s\n" "$$" "$NS_PID" > "$PID_FILE" 2>/dev/null || true
+
+line1=""
+action=""
+if IFS= read -r -u "${NS_PROC[0]}" line1 2>/dev/null; then
+    if [[ "$line1" =~ ^[0-9]+$ ]]; then
+        printf "%s\n" "$line1" > "$ID_FILE" 2>/dev/null || true
+        IFS= read -r -u "${NS_PROC[0]}" action 2>/dev/null || true
+    else
+        action="$line1"
+    fi
+fi
+
+wait "$NS_PID" 2>/dev/null
+ns_rc=$?
+NS_PID=""
+
+if [ -z "$line1" ] && [ "$ns_rc" -ne 0 ]; then
+    # Fallback for minimal notification daemons without -A action support
+    notify-send -u "$URGENCY" -a "Sathwik Server Mesh" "$TITLE" "$BODY" >/dev/null 2>&1 || true
+    exit 0
+fi
+
+case "$action" in
+    update)
+        launch_terminal_action "update"
+        ;;
+    doctor)
+        launch_terminal_action "doctor"
+        ;;
+    status|default)
+        if [ "$SLOT" = "update" ]; then
+            launch_terminal_action "update"
+        else
+            launch_terminal_action "status"
+        fi
+        ;;
+esac
+EOF_NOTIFY
+chmod 0755 "${NOTIFY_ACTION_BIN}.tmp.$$"
+chown root:root "${NOTIFY_ACTION_BIN}.tmp.$$" 2>/dev/null || true
+mv -f "${NOTIFY_ACTION_BIN}.tmp.$$" "$NOTIFY_ACTION_BIN"
+
+# ------------------------------------------------------------------------------
 # 5. WRITE THE HARDENED BACKGROUND DAEMON (/usr/local/lib/sathwik-mesh/sathwik-dnsd)
 # ------------------------------------------------------------------------------
 cat << 'EOF_DAEMON' > "${DAEMON_BIN}.tmp.$$"
@@ -997,11 +1171,11 @@ notify_single_uid() {
     local uid="$1"
     local runtime_dir="$2"
     local slot="$3"
-    local icon="$4"
+    local _unused_icon="$4"
     local urgency="$5"
     local title="$6"
     local body="$7"
-    local user_name gid id_file prev_id="" new_id=""
+    local user_name gid
 
     command -v notify-send >/dev/null 2>&1 || return 0
     [ -S "${runtime_dir}/bus" ] || return 0
@@ -1009,16 +1183,6 @@ notify_single_uid() {
     [ "$uid" -lt 65000 ] 2>/dev/null || return 0
     user_name=$(id -nu "$uid" 2>/dev/null || true)
     [ -n "$user_name" ] || return 0
-
-    id_file="${RUN_DIR}/notif_id_${slot}_${uid}"
-    [ -f "$id_file" ] && IFS= read -r prev_id < "$id_file" 2>/dev/null || true
-
-    local -a ns_args=(-u "$urgency" -a "Sathwik Server Mesh" -c "network")
-    if [ -n "$prev_id" ] && [[ "$prev_id" =~ ^[0-9]+$ ]]; then
-        ns_args+=(-p -r "$prev_id")
-    else
-        ns_args+=(-p)
-    fi
 
     local -a exec_cmd=()
     if command -v setpriv >/dev/null 2>&1; then
@@ -1028,22 +1192,22 @@ notify_single_uid() {
         exec_cmd=(sudo -u "$user_name")
     fi
 
-    new_id=$(DISPLAY="${DISPLAY:-:0}" \
-        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
-        DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
-        "${exec_cmd[@]}" notify-send "${ns_args[@]}" "$title" "$body" 2>/dev/null || true)
-    if [ -z "$new_id" ]; then
-        DISPLAY="${DISPLAY:-:0}" \
-        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
-        DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
-        "${exec_cmd[@]}" notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
+    # Launch interactive notify_action.sh in user@UID.service so terminal clicks escape daemon cgroup
+    if [ -x "$NOTIFY_ACTION_BIN" ] && command -v systemd-run >/dev/null 2>&1; then
+        if XDG_RUNTIME_DIR="$runtime_dir" \
+           DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+           "${exec_cmd[@]}" systemd-run --user --collect --quiet \
+               --property=KillMode=process \
+               --unit="meshguard-notif-${slot}-${uid}-${RANDOM}" \
+               "$NOTIFY_ACTION_BIN" "$slot" "$urgency" "$title" "$body" >/dev/null 2>&1; then
+            return 0
+        fi
     fi
 
-    if [ -n "$new_id" ] && [[ "$new_id" =~ ^[0-9]+$ ]]; then
-        ensure_run_dir
-        printf "%s\n" "$new_id" > "$id_file"
-        chmod 0644 "$id_file" 2>/dev/null || true
-    fi
+    DISPLAY="${DISPLAY:-:0}" \
+    WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+    "${exec_cmd[@]}" notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
 }
 
 # Send desktop notification ONLY to active human GUI users (UID >= 1000)
@@ -1064,11 +1228,12 @@ notify_desktop_users() {
     done
 }
 
-UPDATE_CHECK_INTERVAL=21600
+# Check GitHub VERSION every 1h; remind outdated running sessions once per login & every 6h
+UPDATE_CHECK_INTERVAL=3600
+UPDATE_REMIND_INTERVAL=21600
 LAST_UPDATE_FAIL_TIME=0
 printf -v DAEMON_START_TIME '%(%s)T' -1
 
-# Checks pinned GitHub VERSION cleanly and notifies each GUI login session AT MOST ONCE
 check_updates_once_per_login() {
     local now=0 last_chk=0 remote_ver="" avail_ver=""
     printf -v now '%(%s)T' -1
@@ -1101,7 +1266,7 @@ check_updates_once_per_login() {
         return 0
     fi
 
-    local runtime_dir uid bus_sig marker
+    local runtime_dir uid bus_sig marker last_notif_ts=0
     for runtime_dir in /run/user/[0-9]*; do
         [ -d "$runtime_dir" ] || continue
         [ -S "${runtime_dir}/bus" ] || continue
@@ -1111,12 +1276,17 @@ check_updates_once_per_login() {
 
         bus_sig=$(stat -c '%i_%Y' "${runtime_dir}/bus" 2>/dev/null || echo "session")
         marker="${RUN_DIR}/update_notified_${uid}_${bus_sig}"
-        if [ ! -f "$marker" ]; then
+        last_notif_ts=0
+        if [ -f "$marker" ]; then
+            IFS= read -r last_notif_ts < "$marker" 2>/dev/null || true
+            [[ "$last_notif_ts" =~ ^[0-9]+$ ]] || last_notif_ts=0
+        fi
+        if [ ! -f "$marker" ] || [ $((now - last_notif_ts)) -ge "$UPDATE_REMIND_INTERVAL" ]; then
             notify_single_uid "$uid" "$runtime_dir" "update" "software-update-available" "normal" \
                 "Sathwik Server Mesh • Update v${avail_ver}" \
-                "Installed v${MESHGUARD_VERSION} -> v${avail_ver} ready. Run 'sudo server update' to verify SHA-256 & upgrade."
+                "Running v${MESHGUARD_VERSION} -> v${avail_ver} ready. Click to run 'sudo server update'."
             rm -f "${RUN_DIR}/update_notified_${uid}_"* 2>/dev/null || true
-            printf "1\n" > "$marker"
+            printf "%s\n" "$now" > "$marker"
             chmod 0644 "$marker" 2>/dev/null || true
         fi
     done
@@ -1925,7 +2095,7 @@ perform_verify_integrity() {
         echo -e "${RED}❌ SHA-256 verification FAILED! Local files were modified.${NC}"
         rc=1
     fi
-    for f in "$INSTALL_DIR/common.sh" "$INSTALL_DIR/dns_probe.py" "$INSTALL_DIR/sathwik-dnsd" "/usr/local/bin/server"; do
+    for f in "$INSTALL_DIR/common.sh" "$INSTALL_DIR/dns_probe.py" "$INSTALL_DIR/notify_action.sh" "$INSTALL_DIR/sathwik-dnsd" "/usr/local/bin/server"; do
         owner=$(stat -c '%u:%g' "$f" 2>/dev/null || echo "unknown")
         if [ "$owner" != "0:0" ]; then
             echo -e "${RED}❌ Unsafe file ownership on $f ($owner != 0:0 root:root)${NC}"
@@ -2156,7 +2326,7 @@ chmod 0755 "${CLI_BIN}.tmp.$$"
 chown root:root "${CLI_BIN}.tmp.$$" 2>/dev/null || true
 mv -f "${CLI_BIN}.tmp.$$" "$CLI_BIN"
 
-sha256sum "$COMMON_LIB" "$PROBE_PY" "$DAEMON_BIN" "$CLI_BIN" > "$INSTALLED_MANIFEST"
+sha256sum "$COMMON_LIB" "$PROBE_PY" "$NOTIFY_ACTION_BIN" "$DAEMON_BIN" "$CLI_BIN" > "$INSTALLED_MANIFEST"
 chmod 0644 "$INSTALLED_MANIFEST"
 chown root:root "$INSTALLED_MANIFEST" 2>/dev/null || true
 rm -f "$RUN_DIR/available_update" "$RUN_DIR/update_notified_"* "$RUN_DIR/last_fault_diag" 2>/dev/null || true
@@ -2204,7 +2374,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.3.0 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.4.0 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed

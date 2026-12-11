@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.0] - 2026-12-11
+
+### 🖱️ Added: Clickable Desktop Notifications & Smarter Update Reminders
+- **Clickable Notification Actions (`notify_action.sh`)**:
+  - Clicking **Update Available** notifications (or pressing **Update Now**) launches your terminal automatically and runs `sudo server update`.
+  - Clicking route/status notifications (or pressing **Open Status Terminal** / **Run Doctor**) opens a clean terminal displaying a **Sathwik Inteti** welcome banner followed by live `server status` (or `server doctor`) output.
+  - Dispatched asynchronously inside the user's `systemd --user` session (`systemd-run --user` with `KillMode=process`), completely isolated from `sathwik-dnsd`'s cgroup limits and sandbox.
+- **Faster Check Cadence & Polite 6-Hour Update Reminders**:
+  - Reduced upstream `VERSION` polling interval from `6h` to **`1h` (`3600s`)**.
+  - Keeps **1 alert per login session**, and adds a polite **6-hour (`21600s`) reminder** while an outdated version remains running continuously without rebooting.
+
+---
+
 ## [2.3.0] - 2026-12-11
 
 ### 🐛 Critical Fix: Coprocess Pipe Desync & Slow DERP Timeouts

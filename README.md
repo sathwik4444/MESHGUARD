@@ -205,6 +205,7 @@ The current installer creates or uses these paths:
 |---|---|
 | `/usr/local/lib/sathwik-mesh/common.sh` | Shared configuration, validation, and atomic resolver helper library. |
 | `/usr/local/lib/sathwik-mesh/dns_probe.py` | Persistent & single-shot RFC 1035 DNS wire-format validator and MagicDNS detector. |
+| `/usr/local/lib/sathwik-mesh/notify_action.sh` | Clickable desktop notification action handler (launches status, doctor, or `sudo server update`). |
 | `/usr/local/lib/sathwik-mesh/sathwik-dnsd` | Background DNS monitoring and adaptive failover daemon. |
 | `/usr/local/bin/server` | User-facing CLI controller. |
 | `/etc/systemd/system/sathwik-dnsd.service` | systemd service definition (`ProtectSystem=true`, `ReadWritePaths`, `MemoryMax=64M`). |
