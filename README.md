@@ -1,7 +1,7 @@
 # MESHGUARD
 
 **Automated Linux DNS Routing & Resilient AdGuard Failover over Tailscale**  
-*Authored and maintained by [Sathwik Inteti](https://github.com/sathwik4444) ([@sathwik4444](https://github.com/sathwik4444))*
+*Authored and maintained by [Sathwik](https://github.com/sathwik4444) ([@sathwik4444](https://github.com/sathwik4444))*
 
 ## ⚡ Quick install
 
@@ -15,7 +15,7 @@ curl -fsSLO https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main/block.s
 
 The installer runs with administrator privileges and changes system DNS configuration. Review the script and back up any custom resolver or NetworkManager configuration before running it.
 
-[![Author](https://img.shields.io/badge/Author-Sathwik%20Inteti-blue?style=flat&logo=github)](https://github.com/sathwik4444)
+[![Author](https://img.shields.io/badge/Author-Sathwik-blue?style=flat&logo=github)](https://github.com/sathwik4444)
 [![GitHub](https://img.shields.io/badge/GitHub-sathwik4444-181717?style=flat&logo=github)](https://github.com/sathwik4444/MESHGUARD)
 [![ShellCheck](https://github.com/sathwik4444/MESHGUARD/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/sathwik4444/MESHGUARD/actions/workflows/shellcheck.yml)
 [![Linux](https://img.shields.io/badge/platform-Linux-1793D1?logo=linux&logoColor=white)](https://kernel.org/)
@@ -46,7 +46,7 @@ The installer runs with administrator privileges and changes system DNS configur
 
 ## 🛡️ Overview
 
-**MESHGUARD** (formerly *Sathwik Server Mesh*) is an open-source Linux DNS routing, health monitoring, and adaptive failover automation system engineered by **Sathwik Inteti** ([@sathwik4444](https://github.com/sathwik4444)). It establishes seamless, zero-maintenance DNS integration between local Linux machines (Arch Linux, Ubuntu/Debian, Fedora) and self-hosted AdGuard Home or Pi-hole instances running on mobile nodes or remote servers across a private [Tailscale](https://tailscale.com) WireGuard mesh.
+**MESHGUARD** (formerly *Sathwik Server Mesh*) is an open-source Linux DNS routing, health monitoring, and adaptive failover automation system engineered by **Sathwik** ([@sathwik4444](https://github.com/sathwik4444)). It establishes seamless, zero-maintenance DNS integration between local Linux machines (Arch Linux, Ubuntu/Debian, Fedora) and self-hosted AdGuard Home or Pi-hole instances running on mobile nodes or remote servers across a private [Tailscale](https://tailscale.com) WireGuard mesh.
 
 The current installer, `block.sh`, installs and configures:
 
@@ -312,19 +312,18 @@ This workflow provides static analysis. It does not replace end-to-end testing o
 
 ## 👨‍💻 Author and Maintainer
 
-**Sathwik Inteti**
+**Sathwik**
 - **GitHub:** [@sathwik4444](https://github.com/sathwik4444)
 - **Repository:** [https://github.com/sathwik4444/MESHGUARD](https://github.com/sathwik4444/MESHGUARD)
-- **Email:** [sathwikinteti@gmail.com](mailto:sathwikinteti@gmail.com)
 - **Project:** Creator of MESHGUARD and Sathwik Server Mesh automation tools.
 
 ## 🏷️ Keywords and Search Topics
 
 For search engine indexing (Google, GitHub, Bing) and semantic discovery:
 
-`Sathwik` · `Sathwik Inteti` · `sathwik4444` · `Sathwik Server Mesh` · `sathwik meshguard` · `Sathwik Tailscale DNS` · `Tailscale AdGuard DNS Failover` · `Linux DNS Routing Automation` · `Arch Linux Tailscale DNS` · `RFC 1035 Wire Format DNS Prober` · `Zero-Fork Python DNS Coprocess` · `AdGuard Home Failover Watchdog` · `NetworkManager DNS Dispatcher` · `systemd-resolved Bypass` · `Tailscale Mesh AdBlocker`
+`Sathwik` · `sathwik4444` · `Sathwik Server Mesh` · `sathwik meshguard` · `Sathwik Tailscale DNS` · `Tailscale AdGuard DNS Failover` · `Linux DNS Routing Automation` · `Arch Linux Tailscale DNS` · `RFC 1035 Wire Format DNS Prober` · `Zero-Fork Python DNS Coprocess` · `AdGuard Home Failover Watchdog` · `NetworkManager DNS Dispatcher` · `systemd-resolved Bypass` · `Tailscale Mesh AdBlocker`
 
 ## 📄 License
 
 This project is licensed under the [MIT License](LICENSE) - see the [LICENSE](LICENSE) file for details.  
-Copyright (c) 2026 **Sathwik Inteti** ([@sathwik4444](https://github.com/sathwik4444)).
+Copyright (c) 2026 **Sathwik** ([@sathwik4444](https://github.com/sathwik4444)).

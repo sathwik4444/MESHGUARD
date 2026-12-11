@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.4.0)
-# Author: Sathwik Inteti (@sathwik4444) <sathwikinteti@gmail.com>
+# Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
 # ==============================================================================
@@ -37,6 +37,7 @@ INSTALL_DIR="/usr/local/lib/sathwik-mesh"
 COMMON_LIB="$INSTALL_DIR/common.sh"
 PROBE_PY="$INSTALL_DIR/dns_probe.py"
 NOTIFY_ACTION_BIN="$INSTALL_DIR/notify_action.sh"
+UPDATE_ICON_SVG="$INSTALL_DIR/meshguard-update.svg"
 DAEMON_BIN="$INSTALL_DIR/sathwik-dnsd"
 CLI_BIN="/usr/local/bin/server"
 SERVICE_FILE="/etc/systemd/system/sathwik-dnsd.service"
@@ -691,6 +692,8 @@ INSTALL_DIR="/usr/local/lib/sathwik-mesh"
 PROBE_PY="$INSTALL_DIR/dns_probe.py"
 # shellcheck disable=SC2034
 NOTIFY_ACTION_BIN="$INSTALL_DIR/notify_action.sh"
+# shellcheck disable=SC2034
+UPDATE_ICON_SVG="$INSTALL_DIR/meshguard-update.svg"
 NM_CONF_FILE="/etc/NetworkManager/conf.d/99-sathwik-dns.conf"
 SERVICE_NAME="sathwik-dnsd.service"
 
@@ -956,12 +959,40 @@ chown root:root "${COMMON_LIB}.tmp.$$" 2>/dev/null || true
 mv -f "${COMMON_LIB}.tmp.$$" "$COMMON_LIB"
 
 # ------------------------------------------------------------------------------
-# 4B. WRITE INTERACTIVE NOTIFICATION ACTION HANDLER (notify_action.sh)
+# 4B. WRITE UPDATE NOTIFICATION VECTOR BADGE & ACTION HANDLER (notify_action.sh)
 # ------------------------------------------------------------------------------
+cat << 'EOF_ICON' > "${UPDATE_ICON_SVG}.tmp.$$"
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#09111E"/>
+      <stop offset="100%" stop-color="#11243E"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="arrow" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#ECFDF5"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="3.5"/>
+  <path d="M64 22 L97 35.5 V64 C97 86 82.6 102.5 64 109 C45.4 102.5 31 86 31 64 V35.5 Z"
+        fill="#0F172A" stroke="url(#shield)" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M64 39 L83 59 H71.5 V85 H56.5 V59 H45 Z" fill="url(#arrow)"/>
+  <circle cx="98" cy="30" r="13" fill="#F59E0B" fill-opacity="0.24"/>
+  <circle cx="98" cy="30" r="8.5" fill="#F59E0B" stroke="#09111E" stroke-width="2.5"/>
+</svg>
+EOF_ICON
+chmod 0644 "${UPDATE_ICON_SVG}.tmp.$$"
+chown root:root "${UPDATE_ICON_SVG}.tmp.$$" 2>/dev/null || true
+mv -f "${UPDATE_ICON_SVG}.tmp.$$" "$UPDATE_ICON_SVG"
+
 cat << 'EOF_NOTIFY' > "${NOTIFY_ACTION_BIN}.tmp.$$"
 #!/usr/bin/env bash
 # Interactive desktop notification dispatcher executed inside user's systemd --user session.
-# Handles click actions ("default", "update", "status", "doctor") without blocking sathwik-dnsd.
+# Handles click actions ("default", "update", "changelog", "status", "doctor", "later") without blocking sathwik-dnsd.
 
 set -uo pipefail
 
@@ -969,6 +1000,7 @@ SLOT="${1:-route}"
 URGENCY="${2:-normal}"
 TITLE="${3:-Sathwik Server Mesh}"
 BODY="${4:-}"
+UPDATE_ICON_SVG="/usr/local/lib/sathwik-mesh/meshguard-update.svg"
 
 command -v notify-send >/dev/null 2>&1 || exit 0
 
@@ -994,62 +1026,124 @@ trap cleanup_ns EXIT INT TERM
 PREV_ID=""
 [ -f "$ID_FILE" ] && IFS= read -r PREV_ID < "$ID_FILE" 2>/dev/null || true
 
-NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "network" -p)
-if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
-    NS_ARGS+=(-r "$PREV_ID")
-fi
-
 if [ "$SLOT" = "update" ]; then
-    NS_ARGS+=(-A "default=Run sudo server update" -A "update=Update Now")
+    NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh · Updater" -c "network" -p -h boolean:resident:true)
+    if [ -f "$UPDATE_ICON_SVG" ]; then
+        NS_ARGS+=(-i "$UPDATE_ICON_SVG")
+    else
+        NS_ARGS+=(-i "software-update-available")
+    fi
+    if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
+        NS_ARGS+=(-r "$PREV_ID")
+    fi
+    NS_ARGS+=(-A "default=Review & Install Update" -A "update=Install Now" -A "changelog=What's New" -A "later=Remind Later")
 else
+    NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "network" -p)
+    if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
+        NS_ARGS+=(-r "$PREV_ID")
+    fi
     NS_ARGS+=(-A "default=Open Status Terminal" -A "status=Server Status" -A "doctor=Run Doctor")
 fi
 
 launch_terminal_action() {
     local mode="$1"
-    local term_script
+    local term_script old_umask
+    old_umask=$(umask)
     umask 077
-    term_script=$(mktemp "${USER_RUN}/meshguard-term.XXXXXXXXXX.sh") || exit 1
+    term_script=$(mktemp "${USER_RUN}/meshguard-term.XXXXXXXXXX.sh") || { umask "$old_umask"; exit 1; }
 
     cat << 'EOF_TERM_HDR' > "$term_script"
 #!/usr/bin/env bash
 rm -f -- "$0" 2>/dev/null || true
+umask 022
+TARGET_HOME="${HOME:-/home/$(id -un 2>/dev/null || true)}"
+if [ -n "$TARGET_HOME" ] && [ -d "$TARGET_HOME" ]; then
+    cd "$TARGET_HOME" 2>/dev/null || true
+fi
 clear 2>/dev/null || true
-printf "\033[1;36m"
-cat << 'BANNER'
-╔══════════════════════════════════════════════════════════════╗
-║             🛡️  MESHGUARD — SATHWIK SERVER MESH              ║
-║         Thank you for using MESHGUARD DNS Failover!          ║
-║      Engineered by Sathwik Inteti (github.com/sathwik4444)   ║
-╚══════════════════════════════════════════════════════════════╝
-BANNER
-printf "\033[0m\n"
+if command -v fastfetch >/dev/null 2>&1; then
+    fastfetch
+    printf "\n"
+fi
+printf "\033[36m╭────────────────────────────────────────────────────────────╮\033[0m\n"
+printf "\033[36m│\033[0m  \033[1;32m◆\033[0m  \033[1;97mM E S H G U A R D   ·   SATHWIK SERVER MESH\033[0m            \033[36m│\033[0m\n"
+printf "\033[36m│\033[0m  \033[0;36m├─\033[0m \033[0;37mAdaptive DNS Failover & Tailscale Guardian\033[0m             \033[36m│\033[0m\n"
+printf "\033[36m│\033[0m  \033[0;36m╰─\033[0m \033[2;37mBuilt by Sathwik · github.com/sathwik4444\033[0m              \033[36m│\033[0m\n"
+printf "\033[36m╰────────────────────────────────────────────────────────────╯\033[0m\n\n"
 EOF_TERM_HDR
 
     case "$mode" in
-        update)
-            cat << 'EOF_TERM_UPD' >> "$term_script"
-printf "\033[1;33m⬆️  Starting SHA-256 verified update (sudo server update)...\033[0m\n\n"
-sudo server update || true
-printf "\n\033[0;32m✓ Done! Press Ctrl+D or close this window when finished.\033[0m\n"
-exec "${SHELL:-/bin/bash}" -i
+        update|changelog)
+            local auto_flag="0"
+            [ "$mode" = "update" ] && auto_flag="1"
+            cat << EOF_TERM_UPD >> "$term_script"
+AUTO_INSTALL="$auto_flag"
+CUR_VER="current"
+AVAIL_VER="latest"
+REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
+if [ -r /usr/local/lib/sathwik-mesh/common.sh ]; then
+    CUR_VER=\$(awk -F'"' '/^MESHGUARD_VERSION=/{print \$2; exit}' /usr/local/lib/sathwik-mesh/common.sh 2>/dev/null || echo "current")
+fi
+if [ -r /run/sathwik-mesh/available_update ]; then
+    IFS= read -r AVAIL_VER < /run/sathwik-mesh/available_update 2>/dev/null || true
+fi
+if [ -z "\$AVAIL_VER" ] || [ "\$AVAIL_VER" = "latest" ]; then
+    AVAIL_VER=\$(curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 0 --connect-timeout 2 --max-time 4 "\${REPO_BASE}/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "latest")
+fi
+
+VER_LINE="Current  v\${CUR_VER}   →   New Release  v\${AVAIL_VER}"
+PAD_COUNT=\$((58 - \${#VER_LINE}))
+[ "\$PAD_COUNT" -lt 0 ] && PAD_COUNT=0
+PAD_STR=\$(printf "%*s" "\$PAD_COUNT" "")
+printf "\033[33m╭─ UPDATE READY ─────────────────────────────────────────────╮\033[0m\n"
+printf "\033[33m│\033[0m  \033[1;97m%s\033[0m%s\033[33m│\033[0m\n" "\$VER_LINE" "\$PAD_STR"
+printf "\033[33m│\033[0m  \033[0;32mSecurity  TLS 1.2 + SHA-256 Checksum Verified\033[0m             \033[33m│\033[0m\n"
+printf "\033[33m│\033[0m  \033[0;36mPreserve  AdGuard IP · Failover Mode · Tailscale Login\033[0m    \033[33m│\033[0m\n"
+printf "\033[33m╰────────────────────────────────────────────────────────────╯\033[0m\n"
+
+NOTES=\$(curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 0 --connect-timeout 2 --max-time 4 "\${REPO_BASE}/CHANGELOG.md" 2>/dev/null | awk '/^## \\[/{c++; if(c>1) exit; next} c==1 && NF{print}' | head -n 7 || true)
+if [ -n "\$NOTES" ]; then
+    printf "\n\033[1;36mRelease Highlights:\033[0m\n"
+    printf "%s\n" "\$NOTES" | sed 's/^/  /'
+fi
+printf "\n"
+
+DO_UPDATE=1
+if [ "\$AUTO_INSTALL" != "1" ]; then
+    printf "\033[1;33m[Enter / y]\033[0m Install Update (sudo)   \033[0;36m[s]\033[0m Server Status   \033[2;37m[q]\033[0m Later : "
+    read -r -n 1 choice || choice="q"
+    printf "\n\n"
+    case "\$choice" in
+        ""|"y"|"Y") DO_UPDATE=1 ;;
+        "s"|"S") DO_UPDATE=0; server status || true ;;
+        *) DO_UPDATE=0; printf "\033[2;37mUpdate postponed. Run 'sudo server update' anytime.\033[0m\n\n" ;;
+    esac
+fi
+
+if [ "\$DO_UPDATE" -eq 1 ]; then
+    printf "\033[1;33m▲  Launching SHA-256 verified updater (sudo server update)...\033[0m\n\n"
+    sudo server update || true
+    printf "\n\033[0;32m✓ Updater finished! Press Ctrl+D or close this window when ready.\033[0m\n"
+fi
+exec env MESHGUARD_SKIP_FASTFETCH=1 "\${SHELL:-/bin/bash}" -i
 EOF_TERM_UPD
             ;;
         doctor)
             cat << 'EOF_TERM_DOC' >> "$term_script"
 server doctor || true
 server status || true
-exec "${SHELL:-/bin/bash}" -i
+exec env MESHGUARD_SKIP_FASTFETCH=1 "${SHELL:-/bin/bash}" -i
 EOF_TERM_DOC
             ;;
         *)
             cat << 'EOF_TERM_STA' >> "$term_script"
 server status || true
-exec "${SHELL:-/bin/bash}" -i
+exec env MESHGUARD_SKIP_FASTFETCH=1 "${SHELL:-/bin/bash}" -i
 EOF_TERM_STA
             ;;
     esac
     chmod 0700 "$term_script"
+    umask "$old_umask"
 
     if command -v kgx >/dev/null 2>&1; then
         exec kgx -T "Sathwik Server Mesh" -e "$term_script"
@@ -1102,7 +1196,12 @@ NS_PID=""
 
 if [ -z "$line1" ] && [ "$ns_rc" -ne 0 ]; then
     # Fallback for minimal notification daemons without -A action support
-    notify-send -u "$URGENCY" -a "Sathwik Server Mesh" "$TITLE" "$BODY" >/dev/null 2>&1 || true
+    local_fb_args=(-u "$URGENCY" -a "Sathwik Server Mesh")
+    if [ "$SLOT" = "update" ]; then
+        local_fb_args=(-u "$URGENCY" -a "Sathwik Server Mesh · Updater" -h boolean:resident:true)
+        [ -f "$UPDATE_ICON_SVG" ] && local_fb_args+=(-i "$UPDATE_ICON_SVG")
+    fi
+    notify-send "${local_fb_args[@]}" "$TITLE" "$BODY" >/dev/null 2>&1 || true
     exit 0
 fi
 
@@ -1110,12 +1209,21 @@ case "$action" in
     update)
         launch_terminal_action "update"
         ;;
+    changelog)
+        launch_terminal_action "changelog"
+        ;;
+    later)
+        exit 0
+        ;;
     doctor)
         launch_terminal_action "doctor"
         ;;
-    status|default)
+    status)
+        launch_terminal_action "status"
+        ;;
+    default)
         if [ "$SLOT" = "update" ]; then
-            launch_terminal_action "update"
+            launch_terminal_action "changelog"
         else
             launch_terminal_action "status"
         fi
@@ -1175,7 +1283,7 @@ notify_single_uid() {
     local urgency="$5"
     local title="$6"
     local body="$7"
-    local user_name gid
+    local user_name gid user_home
 
     command -v notify-send >/dev/null 2>&1 || return 0
     [ -S "${runtime_dir}/bus" ] || return 0
@@ -1183,6 +1291,8 @@ notify_single_uid() {
     [ "$uid" -lt 65000 ] 2>/dev/null || return 0
     user_name=$(id -nu "$uid" 2>/dev/null || true)
     [ -n "$user_name" ] || return 0
+    user_home=$(getent passwd "$uid" 2>/dev/null | cut -d: -f6 || true)
+    [ -n "$user_home" ] && [ -d "$user_home" ] || user_home="/home/${user_name}"
 
     local -a exec_cmd=()
     if command -v setpriv >/dev/null 2>&1; then
@@ -1194,9 +1304,11 @@ notify_single_uid() {
 
     # Launch interactive notify_action.sh in user@UID.service so terminal clicks escape daemon cgroup
     if [ -x "$NOTIFY_ACTION_BIN" ] && command -v systemd-run >/dev/null 2>&1; then
-        if XDG_RUNTIME_DIR="$runtime_dir" \
+        if HOME="$user_home" \
+           XDG_RUNTIME_DIR="$runtime_dir" \
            DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
            "${exec_cmd[@]}" systemd-run --user --collect --quiet \
+               --working-directory="$user_home" \
                --property=KillMode=process \
                --unit="meshguard-notif-${slot}-${uid}-${RANDOM}" \
                "$NOTIFY_ACTION_BIN" "$slot" "$urgency" "$title" "$body" >/dev/null 2>&1; then
@@ -1283,8 +1395,8 @@ check_updates_once_per_login() {
         fi
         if [ ! -f "$marker" ] || [ $((now - last_notif_ts)) -ge "$UPDATE_REMIND_INTERVAL" ]; then
             notify_single_uid "$uid" "$runtime_dir" "update" "software-update-available" "normal" \
-                "Sathwik Server Mesh • Update v${avail_ver}" \
-                "Running v${MESHGUARD_VERSION} -> v${avail_ver} ready. Click to run 'sudo server update'."
+                "Software Update Ready  •  v${avail_ver}" \
+                "<b>v${MESHGUARD_VERSION}  →  v${avail_ver}</b>  ·  SHA-256 Verified Release\n<i>Click to preview notes &amp; install via sudo server update</i>"
             rm -f "${RUN_DIR}/update_notified_${uid}_"* 2>/dev/null || true
             printf "%s\n" "$now" > "$marker"
             chmod 0644 "$marker" 2>/dev/null || true
@@ -1987,20 +2099,20 @@ show_status() {
     local ts_ip ts_status_out=""
     ts_ip=$(tailscale ip -4 2>/dev/null || echo "")
 
-    echo -e "\n${BOLD}================ SATHWIK SERVER MESH (v${MESHGUARD_VERSION}) ================${NC}"
+    echo -e "\n${CYAN}╭─ ${BOLD}SATHWIK SERVER MESH${NC}${CYAN} ────────────────────────── ${BOLD}v${MESHGUARD_VERSION}${NC}${CYAN} ─╮${NC}"
 
     if [ -n "$avail_ver" ] && version_gt "$avail_ver" "$MESHGUARD_VERSION"; then
-        echo -e "${BOLD}Update Status:${NC}      ${YELLOW}⬆️ Update Available: v${MESHGUARD_VERSION} -> v${avail_ver} (Run: ${CYAN}sudo server update${YELLOW})${NC}"
+        echo -e "  ${BOLD}Update Status${NC}     ${YELLOW}▲ v${MESHGUARD_VERSION} -> v${avail_ver} available${NC} (Run: ${CYAN}sudo server update${NC})"
     fi
 
     if [ "$svc_state" = "active" ]; then
-        echo -e "${BOLD}Daemon Service:${NC}     ${GREEN}✓ Running ($SERVICE_NAME)${NC}"
+        echo -e "  ${BOLD}Daemon Service${NC}    ${GREEN}● Running${NC} ($SERVICE_NAME)"
     else
-        echo -e "${BOLD}Daemon Service:${NC}     ${RED}✗ $svc_state (Run: sudo server auto)${NC}"
+        echo -e "  ${BOLD}Daemon Service${NC}    ${RED}○ $svc_state${NC} (Run: ${CYAN}sudo server auto${NC})"
     fi
 
     if [ -n "$ts_ip" ]; then
-        echo -e "${BOLD}Tailscale Status:${NC}   ${GREEN}Connected ($ts_ip)${NC}"
+        echo -e "  ${BOLD}Tailscale Mesh${NC}    ${GREEN}● Connected${NC} ($ts_ip)"
         ts_status_out=$(tailscale status 2>/dev/null || true)
         local ip peer_summary=""
         local -a ips_arr=()
@@ -2008,53 +2120,53 @@ show_status() {
         for ip in "${ips_arr[@]}"; do
             [ -z "$ip" ] && continue
             if printf "%s\n" "$ts_status_out" | grep -qE "(^|[[:space:]])${ip//./\\.}([[:space:]]|$)"; then
-                peer_summary="${peer_summary}${GREEN}✓ ${ip}${NC}  "
+                peer_summary="${peer_summary}${GREEN}● ${ip}${NC}  "
             else
-                peer_summary="${peer_summary}${RED}✗ ${ip} (missing)${NC}  "
+                peer_summary="${peer_summary}${RED}○ ${ip} (missing)${NC}  "
             fi
         done
-        echo -e "${BOLD}Server(s) in Mesh:${NC}  ${peer_summary}"
+        echo -e "  ${BOLD}AdGuard Targets${NC}   ${peer_summary}"
     else
-        echo -e "${BOLD}Tailscale Status:${NC}   ${RED}Logged Out / Disconnected${NC} (Run: ${CYAN}server login${NC})"
+        echo -e "  ${BOLD}Tailscale Mesh${NC}    ${RED}○ Disconnected${NC} (Run: ${CYAN}server login${NC})"
     fi
 
     case "$mode" in
         on)
-            echo -e "${BOLD}Operating Mode:${NC}     ${CYAN}🔒 FORCED ON${NC} (Locked to $PRIMARY_ADGUARD_IP)"
+            echo -e "  ${BOLD}Operating Mode${NC}    ${CYAN}◈ FORCED ON${NC} (Locked to $PRIMARY_ADGUARD_IP)"
             ;;
         off)
-            echo -e "${BOLD}Operating Mode:${NC}     ${YELLOW}🔓 FORCED OFF${NC} (Bypassing server -> Natural DNS)"
+            echo -e "  ${BOLD}Operating Mode${NC}    ${YELLOW}◈ FORCED OFF${NC} (Bypassing server -> Natural DNS)"
             ;;
         *)
-            echo -e "${BOLD}Operating Mode:${NC}     ${GREEN}🤖 AUTO FAILOVER${NC} (Targets: $ADGUARD_IPS)"
+            echo -e "  ${BOLD}Operating Mode${NC}    ${GREEN}◈ AUTO FAILOVER${NC} (Targets: $ADGUARD_IPS)"
             ;;
     esac
 
-    echo -ne "${BOLD}RFC 1035 DNS Probe:${NC} "
+    echo -ne "  ${BOLD}RFC 1035 Probe${NC}    "
     local probe_out last_diag=""
     [ -f "$LAST_DIAG_FILE" ] && IFS= read -r last_diag < "$LAST_DIAG_FILE" 2>/dev/null || true
     if probe_out=$(live_dns_verify 2>/dev/null); then
-        echo -e "${GREEN}✓ ${probe_out}${NC}"
+        echo -e "${GREEN}● ${probe_out}${NC}"
     else
-        echo -e "${RED}✗ ${probe_out:-OFFLINE} (Daemon: ${last_probe})${NC}"
+        echo -e "${RED}○ ${probe_out:-OFFLINE}${NC} (Daemon: ${last_probe})"
         if [ -n "$last_diag" ]; then
-            echo -e "${BOLD}Fault Diagnosis:${NC}    ${YELLOW}[${last_diag%%|*}] ${last_diag#*|}{NC}"
+            echo -e "  ${BOLD}Fault Diagnosis${NC}   ${YELLOW}[${last_diag%%|*}] ${last_diag#*|}{NC}"
         fi
     fi
 
     if [ "$route" = "adguard" ]; then
-        echo -e "${BOLD}Active DNS Route:${NC}   ${GREEN}🛡️ AdGuard Server ($active_srv)${NC}"
+        echo -e "  ${BOLD}Active DNS Route${NC}  ${GREEN}◆ AdGuard Server${NC} ($active_srv)"
     elif [ "$route" = "fallback" ]; then
-        echo -e "${BOLD}Active DNS Route:${NC}   ${YELLOW}⚡ Natural Router / Public DNS${NC}"
+        echo -e "  ${BOLD}Active DNS Route${NC}  ${YELLOW}◆ Natural Router / Public DNS${NC}"
     else
-        echo -e "${BOLD}Active DNS Route:${NC}   ${CYAN}Standard System DNS${NC}"
+        echo -e "  ${BOLD}Active DNS Route${NC}  ${CYAN}◆ Standard System DNS${NC}"
     fi
 
-    echo -e "${BOLD}Active /etc/resolv.conf:${NC}"
-    sed 's/^/  /' "$RESOLV_FILE" 2>/dev/null || true
-    echo -e "${BOLD}==========================================================${NC}"
-    echo -e "Commands: ${CYAN}server on${NC} | ${CYAN}server off${NC} | ${CYAN}server auto${NC} | ${CYAN}server status${NC} | ${CYAN}server doctor${NC} | ${CYAN}server ip <ip>${NC}"
-    echo -e "          ${CYAN}server update${NC} | ${CYAN}server verify${NC} | ${CYAN}server logs${NC} | ${CYAN}server login [--switch]${NC}\n"
+    echo -e "  ${BOLD}Active Resolver${NC}   (${RESOLV_FILE})"
+    sed 's/^/    │ /' "$RESOLV_FILE" 2>/dev/null || true
+    echo -e "${CYAN}╰────────────────────────────────────────────────────────╯${NC}"
+    echo -e "  ${BOLD}Commands:${NC} ${CYAN}server on${NC} · ${CYAN}server off${NC} · ${CYAN}server auto${NC} · ${CYAN}server status${NC} · ${CYAN}server doctor${NC}"
+    echo -e "            ${CYAN}server ip <ip>${NC} · ${CYAN}server update${NC} · ${CYAN}server verify${NC} · ${CYAN}server logs${NC} · ${CYAN}server login${NC}\n"
 }
 
 perform_check_update() {
@@ -2095,7 +2207,7 @@ perform_verify_integrity() {
         echo -e "${RED}❌ SHA-256 verification FAILED! Local files were modified.${NC}"
         rc=1
     fi
-    for f in "$INSTALL_DIR/common.sh" "$INSTALL_DIR/dns_probe.py" "$INSTALL_DIR/notify_action.sh" "$INSTALL_DIR/sathwik-dnsd" "/usr/local/bin/server"; do
+    for f in "$INSTALL_DIR/common.sh" "$INSTALL_DIR/dns_probe.py" "$INSTALL_DIR/meshguard-update.svg" "$INSTALL_DIR/notify_action.sh" "$INSTALL_DIR/sathwik-dnsd" "/usr/local/bin/server"; do
         owner=$(stat -c '%u:%g' "$f" 2>/dev/null || echo "unknown")
         if [ "$owner" != "0:0" ]; then
             echo -e "${RED}❌ Unsafe file ownership on $f ($owner != 0:0 root:root)${NC}"
@@ -2108,7 +2220,7 @@ perform_verify_integrity() {
 
 perform_secure_update() {
     local force_flag="${1:-}"
-    echo -e "${CYAN}🔒 Verifying upstream version from pinned repo: ${UPDATE_REPO_BASE}${NC}"
+    echo -e "${CYAN}[1/4] Checking pinned origin (${UPDATE_REPO_BASE})...${NC}"
     local remote_ver
     if ! remote_ver=$(fetch_remote_version); then
         echo -e "${RED}❌ Failed to verify GitHub VERSION file over TLS 1.2 (zero redirects allowed).${NC}"
@@ -2121,7 +2233,7 @@ perform_secure_update() {
         exit 0
     fi
 
-    echo -e "${CYAN}⬇️ Downloading release v${remote_ver} and SHA-256 checksum...${NC}"
+    echo -e "${CYAN}[2/4] Downloading release v${remote_ver} & SHA-256 manifest...${NC}"
     ensure_run_dir
     umask 077
     local tmp_sha tmp_script
@@ -2151,6 +2263,7 @@ perform_secure_update() {
         exit 1
     fi
 
+    echo -e "${CYAN}[3/4] Verifying SHA-256 checksum & bash syntax...${NC}"
     actual_hash=$(sha256sum "$tmp_script" | awk '{print $1}')
     if [ "$actual_hash" != "$expected_hash" ]; then
         rm -f -- "$tmp_script"
@@ -2170,7 +2283,7 @@ perform_secure_update() {
     chmod 0700 "$tmp_script"
     rm -f "$AVAILABLE_UPDATE_FILE" "${RUN_DIR}/update_notified_"* 2>/dev/null || true
 
-    echo -e "${CYAN}🚀 Applying verified v${remote_ver} upgrade (preserving IP, mode & Tailscale login)...${NC}"
+    echo -e "${CYAN}[4/4] Applying verified v${remote_ver} upgrade (preserving IP, mode & Tailscale login)...${NC}"
     exec bash -c 'rc=0; bash "$1" || rc=$?; rm -f -- "$1"; exit "$rc"' _ "$tmp_script"
 }
 
@@ -2326,7 +2439,7 @@ chmod 0755 "${CLI_BIN}.tmp.$$"
 chown root:root "${CLI_BIN}.tmp.$$" 2>/dev/null || true
 mv -f "${CLI_BIN}.tmp.$$" "$CLI_BIN"
 
-sha256sum "$COMMON_LIB" "$PROBE_PY" "$NOTIFY_ACTION_BIN" "$DAEMON_BIN" "$CLI_BIN" > "$INSTALLED_MANIFEST"
+sha256sum "$COMMON_LIB" "$PROBE_PY" "$UPDATE_ICON_SVG" "$NOTIFY_ACTION_BIN" "$DAEMON_BIN" "$CLI_BIN" > "$INSTALLED_MANIFEST"
 chmod 0644 "$INSTALLED_MANIFEST"
 chown root:root "$INSTALLED_MANIFEST" 2>/dev/null || true
 rm -f "$RUN_DIR/available_update" "$RUN_DIR/update_notified_"* "$RUN_DIR/last_fault_diag" 2>/dev/null || true
