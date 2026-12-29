@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.4.0)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.4.1)
 # Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -453,16 +453,17 @@ def check_client_uplink() -> tuple[str, str]:
             return "CLIENT_OFFLINE", "Tailscale daemon (tailscaled) is not responding on this laptop."
 
     if INTERNET_PORT > 0:
-        # Measure 3 fast parallel WAN DNS probes to separate dead Wi-Fi vs weak/lossy client internet
+        # Measure 3 fast parallel WAN DNS probes (2.5s timeout) so high-latency links
+        # (~1.2s-2.4s RTT) classify as CLIENT_WEAK_INTERNET instead of false CLIENT_OFFLINE.
         with ThreadPoolExecutor(max_workers=3) as ex:
-            futs = [ex.submit(udp_probe_once, INTERNET_HOST, 1.2, INTERNET_PORT) for _ in range(3)]
+            futs = [ex.submit(udp_probe_once, INTERNET_HOST, 2.5, INTERNET_PORT) for _ in range(3)]
             results = [f.result() for f in futs]
 
         ok_times = [ms for ok, ms, _, _ in results if ok]
         if not ok_times:
             # Try secondary public DNS only when checking real internet
             if INTERNET_HOST == "1.1.1.1":
-                ok_fb, fb_ms, _, _ = udp_probe_once("8.8.8.8", 1.2, 53)
+                ok_fb, fb_ms, _, _ = udp_probe_once("8.8.8.8", 2.5, 53)
                 if ok_fb:
                     return (
                         "CLIENT_WEAK_INTERNET",
@@ -675,7 +676,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.4.0"
+MESHGUARD_VERSION="2.4.1"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -1179,22 +1180,28 @@ coproc NS_PROC {
 NS_PID=$!
 printf "%s:%s\n" "$$" "$NS_PID" > "$PID_FILE" 2>/dev/null || true
 
+WAIT_SEC=1800
+[ "$SLOT" = "update" ] && WAIT_SEC=14400
+
 line1=""
 action=""
-if IFS= read -r -u "${NS_PROC[0]}" line1 2>/dev/null; then
+if IFS= read -r -t "$WAIT_SEC" -u "${NS_PROC[0]}" line1 2>/dev/null; then
     if [[ "$line1" =~ ^[0-9]+$ ]]; then
         printf "%s\n" "$line1" > "$ID_FILE" 2>/dev/null || true
-        IFS= read -r -u "${NS_PROC[0]}" action 2>/dev/null || true
+        IFS= read -r -t "$WAIT_SEC" -u "${NS_PROC[0]}" action 2>/dev/null || true
     else
         action="$line1"
     fi
+else
+    # Clean up idle watcher & notify-send so transient user units do not linger indefinitely
+    kill "$NS_PID" 2>/dev/null || true
 fi
 
 wait "$NS_PID" 2>/dev/null
 ns_rc=$?
 NS_PID=""
 
-if [ -z "$line1" ] && [ "$ns_rc" -ne 0 ]; then
+if [ -z "$line1" ] && [ "$ns_rc" -ne 0 ] && [ "$ns_rc" -ne 143 ]; then
     # Fallback for minimal notification daemons without -A action support
     local_fb_args=(-u "$URGENCY" -a "Sathwik Server Mesh")
     if [ "$SLOT" = "update" ]; then
@@ -1213,6 +1220,7 @@ case "$action" in
         launch_terminal_action "changelog"
         ;;
     later)
+        printf "%(%s)T\n" -1 > "${USER_RUN}/meshguard_update_snoozed_at" 2>/dev/null || true
         exit 0
         ;;
     doctor)
@@ -1378,7 +1386,7 @@ check_updates_once_per_login() {
         return 0
     fi
 
-    local runtime_dir uid bus_sig marker last_notif_ts=0
+    local runtime_dir uid bus_sig marker snooze_file last_notif_ts=0 snooze_ts=0
     for runtime_dir in /run/user/[0-9]*; do
         [ -d "$runtime_dir" ] || continue
         [ -S "${runtime_dir}/bus" ] || continue
@@ -1388,10 +1396,18 @@ check_updates_once_per_login() {
 
         bus_sig=$(stat -c '%i_%Y' "${runtime_dir}/bus" 2>/dev/null || echo "session")
         marker="${RUN_DIR}/update_notified_${uid}_${bus_sig}"
+        snooze_file="${runtime_dir}/meshguard_update_snoozed_at"
         last_notif_ts=0
         if [ -f "$marker" ]; then
             IFS= read -r last_notif_ts < "$marker" 2>/dev/null || true
             [[ "$last_notif_ts" =~ ^[0-9]+$ ]] || last_notif_ts=0
+        fi
+        if [ -f "$snooze_file" ]; then
+            snooze_ts=0
+            IFS= read -r snooze_ts < "$snooze_file" 2>/dev/null || true
+            if [[ "$snooze_ts" =~ ^[0-9]+$ ]] && [ "$snooze_ts" -gt "$last_notif_ts" ]; then
+                last_notif_ts="$snooze_ts"
+            fi
         fi
         if [ ! -f "$marker" ] || [ $((now - last_notif_ts)) -ge "$UPDATE_REMIND_INTERVAL" ]; then
             notify_single_uid "$uid" "$runtime_dir" "update" "software-update-available" "normal" \
@@ -1703,6 +1719,28 @@ LAST_NOTIF_TIME=0
 NOTIF_COOLDOWN=180
 BOOT_GRACE_SEC=25
 BOOT_SILENT_NOTIFIED=0
+LAST_TS_DNS_FIX_TIME=0
+TS_DNS_FIX_COOLDOWN=300
+
+heal_tailscale_dns_fight() {
+    local header="$1"
+    case "$header" in
+        *"generated by tailscale"*)
+            local now=0
+            printf -v now '%(%s)T' -1
+            if [ $((now - LAST_TS_DNS_FIX_TIME)) -ge "$TS_DNS_FIX_COOLDOWN" ]; then
+                LAST_TS_DNS_FIX_TIME=$now
+                if command -v tailscale >/dev/null 2>&1; then
+                    tailscale set --accept-dns=false >/dev/null 2>&1 || true
+                fi
+                echo "[sathwik-dnsd] 🛡️ Detected Tailscale DNS fight (accept-dns=true); auto-disabled to stop /etc/resolv.conf overwrites."
+                log_mesh_event "CONFLICT" "TAILSCALE_DNS_FIGHT" "$PRIMARY_ADGUARD_IP" "0" "Tailscale overwrote /etc/resolv.conf; auto-ran tailscale set --accept-dns=false"
+            fi
+            return 0
+            ;;
+    esac
+    return 1
+}
 
 while true; do
     load_mesh_config
@@ -1773,10 +1811,13 @@ while true; do
                             LAST_NOTIF_TIME=$now
                         fi
                     fi
-                elif [ "$CURRENT_HEADER" != "$ADGUARD_TAG" ] || { [ -n "$CURRENT_SERVER" ] && [ "$CURRENT_SERVER" != "$VERIFIED_IP" ]; }; then
+                elif [ -n "$CURRENT_SERVER" ] && [ "$CURRENT_SERVER" != "$VERIFIED_IP" ]; then
                     write_adguard_resolv "$ADGUARD_TAG" "AUTO - AdGuard Shield Active" "$VERIFIED_IP"
                     echo "[sathwik-dnsd] 🔄 Switched active AdGuard endpoint to $VERIFIED_IP."
                     log_mesh_event "SWITCH" "ENDPOINT_FAILOVER" "$VERIFIED_IP" "${VERIFIED_MS:-0}" "Switched active AdGuard endpoint"
+                elif [ "$CURRENT_HEADER" != "$ADGUARD_TAG" ]; then
+                    heal_tailscale_dns_fight "$CURRENT_HEADER" || true
+                    write_adguard_resolv "$ADGUARD_TAG" "AUTO - AdGuard Shield Active" "$VERIFIED_IP"
                 fi
             else
                 CONSECUTIVE_HEALTHY=0
@@ -1802,6 +1843,7 @@ while true; do
                     fi
                 else
                     if [ "$CURRENT_HEADER" != "$FALLBACK_TAG" ]; then
+                        heal_tailscale_dns_fight "$CURRENT_HEADER" || true
                         write_fallback_resolv "$FALLBACK_TAG" "AUTO - Server Offline Natural Fallback"
                     fi
                     # If boot grace suppressed the initial alert and server stays dead past 25s, notify once cleanly
@@ -2487,7 +2529,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.4.0 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.4.1 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed
