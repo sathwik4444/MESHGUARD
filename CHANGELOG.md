@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.8.0] - 2026-12-30
+
+### ✨ Fixed: Mainstream Center Dynamic Island (`osd.pill`) — Zero Side-Pill Bugs
+- **Replaced Detached `JobViewServer` Side Pill with Native QuickShell `osd.pill` IPC**:
+  - *Root Cause:* QuickShell `ii` routes `org.kde.JobViewServer` jobs to a detached side bubble (`ProgressPill.qml`) which ignores `appIcon` (hardcoded `content_copy`), overlaps neighboring pills, and can get stuck at `50%` if a command aborts early.
+  - *Fix:* `mesh_qs_osd_pill()` calls QuickShell's official **`qs -c ii ipc call osd pill <icon> "<label>" "<on|off|>"`** API with auto-discovered `WAYLAND_DISPLAY` (sudo-safe!). Renders cleanly inside the **center mainstream Dynamic Island** with native Material Symbols, `on` (green) / `off` (error) states, rolling `%` digits, zero overlap, and automatic dismissal.
+- **Full Cross-Distro Fallback**:
+  - GNOME, KDE, XFCE, Dunst, Mako, and SwayNC continue using clean Freedesktop `notify-send -r <id>` + `-symbolic` icons; headless/SSH Linux systems silently no-op.
+
+---
+
 ## [2.7.0] - 2026-12-30
 
 ### 🚀 Added: Native `org.kde.JobViewServer` Animated Progress in Dynamic Island & KDE

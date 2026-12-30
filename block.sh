@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.7.0)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.8.0)
 # Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -676,7 +676,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.7.0"
+MESHGUARD_VERSION="2.8.0"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -1012,69 +1012,42 @@ mesh_progress_bar() {
     printf "%s" "${bar% }"
 }
 
-# Check if org.kde.JobViewServer is active on the user's session D-Bus
-# (QuickShell ii Dynamic Island & KDE Plasma both expose this native animated progress API).
-mesh_has_jobview() {
-    local runtime_dir="$1"
-    local bus_addr="$2"
-    shift 2
-    local -a runner=("$@")
-    command -v gdbus >/dev/null 2>&1 || return 1
-    [ -S "${runtime_dir}/bus" ] || return 1
-    XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
-        "${runner[@]}" gdbus call --session \
-        --dest org.freedesktop.DBus \
-        --object-path /org/freedesktop/DBus \
-        --method org.freedesktop.DBus.NameHasOwner \
-        "org.kde.JobViewServer" 2>/dev/null | grep -q "true"
-}
-
-# Send a live animated progress update via org.kde.JobViewServer (wavy Material 3 bar,
-# rotating SineCookie badge, rolling percentage digits) with race-free delayed completion.
-mesh_jobview_update() {
-    local slot="$1"
-    local icon="$2"
-    local pct="$3"
-    local msg="$4"
-    local finish="${5:-0}"
-    local runtime_dir="$6"
-    local bus_addr="$7"
-    shift 7
+# Send a native mainstream center Dynamic Island pill via QuickShell (ii) `osd.pill` IPC.
+# - Renders right inside the center Dynamic Island (never overlaps side bubbles or sticks at 50%!)
+# - Auto-discovers WAYLAND_DISPLAY so it works identically both normally and under `sudo`.
+# - `state` is "on" (green), "off" (muted/error), or "" (neutral progress).
+mesh_qs_osd_pill() {
+    local icon="$1"
+    local label="$2"
+    local state="$3"
+    local target_home="$4"
+    local runtime_dir="$5"
+    local bus_addr="$6"
+    shift 6
     local -a runner=("$@")
 
-    local job_id="meshguard-${slot}"
-    local tok_file="${runtime_dir}/meshguard_job_${slot}.tok"
-    local tok="$$_${RANDOM}"
+    command -v qs >/dev/null 2>&1 || return 1
+    [ -d "${target_home}/.config/quickshell/ii" ] || return 1
 
-    XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
-        "${runner[@]}" gdbus call --session \
-        --dest org.kde.JobViewServer \
-        --object-path /JobViewServer \
-        --method org.kde.JobViewServer.UpdateProgress \
-        "$job_id" "MESHGUARD" "$icon" "$pct" "$msg" >/dev/null 2>&1 || return 1
+    local wl_disp="" wl_sock
+    for wl_sock in "${runtime_dir}"/wayland-[0-9]*; do
+        [ -S "$wl_sock" ] || continue
+        case "$wl_sock" in *.lock) continue ;; esac
+        wl_disp="${wl_sock##*/}"
+        break
+    done
+    [ -n "$wl_disp" ] || return 1
 
-    if [ "$finish" = "1" ]; then
-        XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
-            "${runner[@]}" sh -c 'printf "%s\n" "$1" > "$2"' _ "$tok" "$tok_file" 2>/dev/null || true
-        (
-            sleep 1.4
-            cur_tok=""
-            [ -r "$tok_file" ] && IFS= read -r cur_tok < "$tok_file" 2>/dev/null || true
-            if [ "$cur_tok" = "$tok" ]; then
-                XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
-                    "${runner[@]}" gdbus call --session \
-                    --dest org.kde.JobViewServer \
-                    --object-path /JobViewServer \
-                    --method org.kde.JobViewServer.TerminateProgress \
-                    "$job_id" >/dev/null 2>&1 || true
-            fi
-        ) </dev/null >/dev/null 2>&1 &
-    fi
-    return 0
+    HOME="$target_home" \
+    XDG_RUNTIME_DIR="$runtime_dir" \
+    WAYLAND_DISPLAY="$wl_disp" \
+    DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
+    LC_ALL=C.UTF-8 \
+        "${runner[@]}" qs -c ii ipc call osd pill "$icon" "$label" "$state" >/dev/null 2>&1
 }
 
-# Animate rolling percentage digits natively inside QuickShell Dynamic Island (JobViewServer)
-# or KDE Plasma, falling back cleanly to Freedesktop notify-send -r <id> everywhere else.
+# Animate rolling percentage digits cleanly inside the center Dynamic Island (QuickShell osd.pill)
+# or via Freedesktop notify-send -r <id> everywhere else (zero side pills, zero stuck jobs!).
 mesh_animate_progress() {
     local slot="${1:-cli}"
     local role="${2:-sync}"
@@ -1097,9 +1070,9 @@ mesh_animate_progress() {
 }
 
 # Cross-distro live-updating notification helper for interactive CLI actions.
-# - Primary (Hyprland/QuickShell ii & KDE Plasma): native org.kde.JobViewServer progress bar
-#   (rotating SineCookie, animated wavy bar, rolling % digits) — zero dots or flicker!
-# - Fallback (GNOME/Dunst/Mako/SwayNC): Freedesktop notify-send -r <id> in-place updates
+# - Primary (Hyprland/QuickShell ii): native center Dynamic Island `osd.pill` IPC
+#   (zero side-pill overlap, zero stuck jobs, exact Material Symbols, green on / red off states!)
+# - Fallback (GNOME/KDE/Dunst/Mako/SwayNC): Freedesktop notify-send -r <id> in-place updates
 # - Silently no-ops on headless servers, SSH, TTYs, or when MESHGUARD_NO_NOTIFY=1
 mesh_live_notify() {
     [ "${MESHGUARD_NO_NOTIFY:-0}" = "1" ] && return 0
@@ -1146,21 +1119,24 @@ mesh_live_notify() {
         fi
     fi
 
-    # Prefer native org.kde.JobViewServer (QuickShell ii Dynamic Island & KDE) for live progress
-    if [ "$pct" -ge 0 ] 2>/dev/null && [ "$pct" -le 100 ] 2>/dev/null; then
-        if mesh_has_jobview "$runtime_dir" "$bus_addr" "${runner[@]}"; then
-            local jv_msg="$title"
-            local jv_finish=0
-            [ "$pct" -ge 100 ] && jv_finish=1
-            # On final success, show crisp clean message inside the wavy bar before green check
-            if [ -n "$body" ] && [ "$pct" -lt 100 ]; then
-                jv_msg="${title} · ${body}"
+    # Primary on Hyprland/QuickShell ii: mainstream center Dynamic Island `osd.pill`
+    if mesh_is_quickshell_ii "$target_home"; then
+        local osd_state=""
+        local osd_label="$title"
+        if [ "$pct" -ge 100 ] 2>/dev/null; then
+            if [ "$category" = "network.error" ]; then
+                osd_state="off"
+            else
+                osd_state="on"
             fi
-            if mesh_jobview_update "$slot" "$icon" "$pct" "$jv_msg" "$jv_finish" "$runtime_dir" "$bus_addr" "${runner[@]}"; then
-                # On critical/error verdicts, also emit a persistent alert card so failures are noticed
-                if [ "$category" != "network.error" ] || [ "$pct" -lt 100 ]; then
-                    return 0
-                fi
+            [ -n "$body" ] && osd_label="${title} · ${body}"
+        fi
+        if mesh_qs_osd_pill "$icon" "$osd_label" "$osd_state" "$target_home" "$runtime_dir" "$bus_addr" "${runner[@]}"; then
+            # On final critical/error verdicts, also post an actionable notification card
+            if [ "$urgency" = "critical" ]; then
+                command -v notify-send >/dev/null 2>&1 || return 0
+            else
+                return 0
             fi
         fi
     fi
@@ -3079,7 +3055,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.7.0 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.8.0 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed
