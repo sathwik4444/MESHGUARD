@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.9.0] - 2026-12-30
+
+### ✨ Refined: Real Live Telemetry (Zero Fake `%`), Clean Banner & Direct Terminal Actions
+- **Removed Fake Percentage Animations (`mesh_step_pill`)**:
+  - Replaced hardcoded `15% → 55% → 95%` placeholders with **100% real live telemetry**:
+    - `server verify` streams each real file check (`Verify 1/6 · common.sh` … `Verify 6/6 · server` → `Integrity OK · 6/6 · root:root`).
+    - `server doctor` reports real probe state & real RTT (`Probing 100.102.245.39` → `Healthy · 9-14ms` or exact fault verdict).
+    - `server status` reports real RTT & IP (`Shield Active · 11 ms · 100.102.245.39`).
+    - `server on | off | auto` & `server update` show real state transitions & `[1/4]…[4/4]` stages.
+- **Minimal Terminal Banner & Direct Click-to-Command Routing**:
+  - Streamlined the terminal launch banner (`MESHGUARD · Sathwik Server Mesh`) and echoed the exact command being executed (`$ server doctor`, `$ server verify`, `$ sudo tailscale up --accept-dns=false`, `$ server status`).
+  - Wired every clickable notification card to launch its exact matching command automatically (`offline / unstable / anomaly` → `server doctor`, `Tailscale is Off` → `sudo tailscale up --accept-dns=false`, `Integrity Failed` → `server verify`, `Update Ready` → `sudo server update`).
+
+---
+
 ## [2.8.0] - 2026-12-30
 
 ### ✨ Fixed: Mainstream Center Dynamic Island (`osd.pill`) — Zero Side-Pill Bugs
