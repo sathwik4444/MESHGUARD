@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.12.0] - 2026-12-31
+
+### ✨ Added: Polite "Enable Auto?" Prompt & Boot-Readiness Guard
+- **Polite Auto-Mode Suggestion While in `FORCED OFF` (`suggest_auto`)**:
+  - When you manually set `server off` and your AdGuard server stays steadily online (`3` consecutive healthy probes, ~18s), `sathwik-dnsd` sends **one** non-spammy clickable notification: **`AdGuard Server is Online`** (`<ip> · <ms> ms · Switch to Auto?`) with **`[ Enable Auto ]`** and **`[ Stay Off ]`**.
+  - Clicking **`Enable Auto`** opens your terminal cleanly and runs **`sudo server auto`**.
+  - Clicking **`Stay Off`** snoozes the suggestion for **6 hours** (`meshguard_auto_snoozed_at`).
+- **D-Bus Notification Readiness Guard on Boot (`has_notification_owner`)**:
+  - Both `check_tailscale_after_boot()` and `suggest_auto_mode_if_allowed()` verify `org.freedesktop.Notifications` is owned on the user's session D-Bus before marking the notification sent — so fast SDDM→Hyprland logins never drop the `Tailscale is Off` boot alert.
+
+---
+
 ## [2.11.0] - 2026-12-31
 
 ### 🐛 Critical Fix: QuickShell Dynamic Island Silent Replace-ID (`-r`) Bug

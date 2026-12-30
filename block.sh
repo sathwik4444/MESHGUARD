@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.11.0)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.12.0)
 # Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -676,7 +676,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.11.0"
+MESHGUARD_VERSION="2.12.0"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -1245,6 +1245,10 @@ case "$SLOT" in
         NOTIF_CATEGORY="security"
         NOTIF_ROLE="vpn_off"
         ;;
+    suggest_auto)
+        NOTIF_CATEGORY="security"
+        NOTIF_ROLE="shield"
+        ;;
     *)
         case "$TITLE" in
             *"Offline"*|*"Unreachable"*|*"Down"*)
@@ -1295,6 +1299,12 @@ elif [ "$SLOT" = "tailscale" ]; then
         NS_ARGS+=(-r "$PREV_ID")
     fi
     NS_ARGS+=(-A "default=Connect" -A "status=Status" -A "later=Later")
+elif [ "$SLOT" = "suggest_auto" ]; then
+    NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "$NOTIF_CATEGORY" -i "$NOTIF_ICON" -p)
+    if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
+        NS_ARGS+=(-r "$PREV_ID")
+    fi
+    NS_ARGS+=(-A "default=Enable Auto" -A "stay_off=Stay Off")
 elif [ "$SLOT" = "verify" ]; then
     NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "$NOTIF_CATEGORY" -i "$NOTIF_ICON" -p)
     if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
@@ -1421,6 +1431,13 @@ MESHGUARD_NO_NOTIFY=1 server status || true
 exec env MESHGUARD_SKIP_FASTFETCH=1 "${SHELL:-/bin/bash}" -i
 EOF_TERM_TS
             ;;
+        auto_mode)
+            cat << 'EOF_TERM_AUTO' >> "$term_script"
+printf "\033[2;37m$\033[0m \033[1;97msudo server auto\033[0m\n\n"
+MESHGUARD_NO_NOTIFY=1 sudo server auto || true
+exec env MESHGUARD_SKIP_FASTFETCH=1 "${SHELL:-/bin/bash}" -i
+EOF_TERM_AUTO
+            ;;
         verify)
             cat << 'EOF_TERM_VER' >> "$term_script"
 printf "\033[2;37m$\033[0m \033[1;97mserver verify\033[0m\n\n"
@@ -1528,6 +1545,10 @@ case "$action" in
     tsup)
         launch_terminal_action "tsup"
         ;;
+    stay_off)
+        printf "%(%s)T\n" -1 > "${USER_RUN}/meshguard_auto_snoozed_at" 2>/dev/null || true
+        exit 0
+        ;;
     later)
         if [ "$SLOT" = "tailscale" ]; then
             printf "%(%s)T\n" -1 > "${USER_RUN}/meshguard_ts_snoozed_at" 2>/dev/null || true
@@ -1550,6 +1571,8 @@ case "$action" in
             launch_terminal_action "update"
         elif [ "$SLOT" = "tailscale" ]; then
             launch_terminal_action "tsup"
+        elif [ "$SLOT" = "suggest_auto" ]; then
+            launch_terminal_action "auto_mode"
         elif [ "$SLOT" = "verify" ]; then
             launch_terminal_action "verify"
         elif [ "$SLOT" = "anomaly" ] || [ "$SLOT" = "doctor" ] || [ "$NOTIF_CATEGORY" = "network.error" ]; then
@@ -1650,6 +1673,29 @@ notify_single_uid() {
     WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
     "${exec_cmd[@]}" notify-send -u "$urgency" -a "Sathwik Server Mesh" "$title" "$body" >/dev/null 2>&1 || true
+}
+
+# Verify org.freedesktop.Notifications is actually owned before consuming one-time boot markers
+has_notification_owner() {
+    local uid="$1"
+    local runtime_dir="$2"
+    command -v gdbus >/dev/null 2>&1 || return 0
+    local user_name gid
+    local -a exec_cmd=()
+    if command -v setpriv >/dev/null 2>&1; then
+        gid=$(id -g "$uid" 2>/dev/null || printf "%s" "$uid")
+        exec_cmd=(setpriv --reuid="$uid" --regid="$gid" --clear-groups)
+    else
+        user_name=$(id -nu "$uid" 2>/dev/null || return 0)
+        exec_cmd=(sudo -u "$user_name")
+    fi
+    XDG_RUNTIME_DIR="$runtime_dir" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+    "${exec_cmd[@]}" gdbus call --session \
+        --dest org.freedesktop.DBus \
+        --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.NameHasOwner \
+        "org.freedesktop.Notifications" 2>/dev/null | grep -q "true"
 }
 
 # Send desktop notification ONLY to active human GUI users (UID >= 1000)
@@ -1819,6 +1865,8 @@ check_tailscale_after_boot() {
             fi
         fi
         if [ ! -f "$marker" ] || [ $((now - last_notif_ts)) -ge "$UPDATE_REMIND_INTERVAL" ]; then
+            # Wait until the desktop notification daemon (QuickShell/GNOME/etc.) is actually up after login
+            has_notification_owner "$uid" "$runtime_dir" || continue
             notify_single_uid "$uid" "$runtime_dir" "tailscale" "network-error-symbolic" "normal" \
                 "$ts_title" "$ts_body"
             rm -f "${RUN_DIR}/tailscale_notified_${uid}_"* 2>/dev/null || true
@@ -2149,6 +2197,35 @@ BOOT_GRACE_SEC=25
 BOOT_SILENT_NOTIFIED=0
 LAST_TS_DNS_FIX_TIME=0
 TS_DNS_FIX_COOLDOWN=300
+CONSECUTIVE_OFF_ONLINE=0
+SUGGESTED_AUTO_IN_OFF=0
+
+suggest_auto_mode_if_allowed() {
+    local verified_ip="$1"
+    local verified_ms="$2"
+    local now=0 runtime_dir uid snooze_file snooze_ts=0
+    printf -v now '%(%s)T' -1
+
+    for runtime_dir in /run/user/[0-9]*; do
+        [ -d "$runtime_dir" ] || continue
+        [ -S "${runtime_dir}/bus" ] || continue
+        uid="${runtime_dir##*/}"
+        [ "$uid" -ge 1000 ] 2>/dev/null || continue
+        [ "$uid" -lt 65000 ] 2>/dev/null || continue
+        snooze_file="${runtime_dir}/meshguard_auto_snoozed_at"
+        if [ -f "$snooze_file" ]; then
+            snooze_ts=0
+            IFS= read -r snooze_ts < "$snooze_file" 2>/dev/null || true
+            if [[ "$snooze_ts" =~ ^[0-9]+$ ]] && [ $((now - snooze_ts)) -lt "$UPDATE_REMIND_INTERVAL" ]; then
+                continue
+            fi
+        fi
+        has_notification_owner "$uid" "$runtime_dir" || continue
+        notify_single_uid "$uid" "$runtime_dir" "suggest_auto" "security-high-symbolic" "normal" \
+            "AdGuard Server is Online" \
+            "${verified_ip} · ${verified_ms} ms · Switch to Auto?"
+    done
+}
 
 heal_tailscale_dns_fight() {
     local header="$1"
@@ -2185,6 +2262,8 @@ while true; do
     case "$CURRENT_MODE" in
         on)
             SLEEP_SEC=5
+            CONSECUTIVE_OFF_ONLINE=0
+            SUGGESTED_AUTO_IN_OFF=0
             if [ "$CURRENT_HEADER" != "$FORCED_ON_TAG" ] || [ "$CURRENT_ROUTE" != "adguard" ]; then
                 write_adguard_resolv "$FORCED_ON_TAG" "FORCED ON - Strict Server Routing" "$PRIMARY_ADGUARD_IP"
                 echo "[sathwik-dnsd] 🔒 Mode FORCED ON: All DNS traffic locked to $ADGUARD_IPS."
@@ -2210,10 +2289,22 @@ while true; do
                 write_fallback_resolv "$FORCED_OFF_TAG" "FORCED OFF - Natural DNS"
                 echo "[sathwik-dnsd] 🔓 Mode FORCED OFF: Routing via Natural / Public DNS."
             fi
-            probe_adguard 1.2 1 >/dev/null 2>&1 || true
+            if probe_adguard 1.2 1 >/dev/null 2>&1; then
+                CONSECUTIVE_OFF_ONLINE=$((CONSECUTIVE_OFF_ONLINE + 1))
+                # Politely suggest switching back to Auto ONCE per FORCED OFF session after 3 clean probes (~18s)
+                if [ "$CONSECUTIVE_OFF_ONLINE" -ge 3 ] && [ "$SUGGESTED_AUTO_IN_OFF" -eq 0 ]; then
+                    SUGGESTED_AUTO_IN_OFF=1
+                    suggest_auto_mode_if_allowed "${VERIFIED_IP:-$PRIMARY_ADGUARD_IP}" "${VERIFIED_MS:-ok}"
+                    echo "[sathwik-dnsd] 💡 Server online during FORCED OFF — sent polite 'Enable Auto?' suggestion."
+                fi
+            else
+                CONSECUTIVE_OFF_ONLINE=0
+            fi
             ;;
         *)
             WARNED_FORCED_ON_OFFLINE=0
+            CONSECUTIVE_OFF_ONLINE=0
+            SUGGESTED_AUTO_IN_OFF=0
             if verify_server_health; then
                 CONSECUTIVE_FAILURE=0
                 CONSECUTIVE_HEALTHY=$((CONSECUTIVE_HEALTHY + 1))
@@ -3036,7 +3127,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.11.0 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.12.0 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed
