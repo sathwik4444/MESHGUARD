@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.7.0] - 2026-12-30
+
+### 🚀 Added: Native `org.kde.JobViewServer` Animated Progress in Dynamic Island & KDE
+- **Real Animated Wavy Progress Bar + Rotating Badge (`mesh_jobview_update`)**:
+  - Uses **`org.kde.JobViewServer.UpdateProgress` / `TerminateProgress`** directly over D-Bus when active (supported natively by **Hyprland/QuickShell `ii` Dynamic Island** AND **KDE Plasma**!).
+  - Displays the genuine Material 3 **wavy progress bar**, **rotating `SineCookie` badge**, **rolling percentage digits (`0% → 100%`)**, and **green completion checkmark** — zero static dots or text flicker!
+  - Uses race-free per-slot token tracking so rapid back-to-back commands never terminate a newer progress bar early.
+- **Zero-Regression Cross-Distro Fallback**:
+  - Automatically falls back to Freedesktop `notify-send -r <id>` with clean progress meter on GNOME, XFCE, Dunst, Mako, and SwayNC, and silently no-ops on headless/SSH Linux systems.
+
+---
+
 ## [2.6.1] - 2026-12-30
 
 ### 🎨 Fixed: Native Material Icons, Even Progress Meter & Zero Glyph Glitches

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.6.1)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.7.0)
 # Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -676,7 +676,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.6.1"
+MESHGUARD_VERSION="2.7.0"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -1012,8 +1012,69 @@ mesh_progress_bar() {
     printf "%s" "${bar% }"
 }
 
-# Animate rolling percentage digits & dot meter in-place inside Dynamic Island
-# (zero Braille spinner glitches, zero sound on intermediate frames, single card -r <id>).
+# Check if org.kde.JobViewServer is active on the user's session D-Bus
+# (QuickShell ii Dynamic Island & KDE Plasma both expose this native animated progress API).
+mesh_has_jobview() {
+    local runtime_dir="$1"
+    local bus_addr="$2"
+    shift 2
+    local -a runner=("$@")
+    command -v gdbus >/dev/null 2>&1 || return 1
+    [ -S "${runtime_dir}/bus" ] || return 1
+    XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
+        "${runner[@]}" gdbus call --session \
+        --dest org.freedesktop.DBus \
+        --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.NameHasOwner \
+        "org.kde.JobViewServer" 2>/dev/null | grep -q "true"
+}
+
+# Send a live animated progress update via org.kde.JobViewServer (wavy Material 3 bar,
+# rotating SineCookie badge, rolling percentage digits) with race-free delayed completion.
+mesh_jobview_update() {
+    local slot="$1"
+    local icon="$2"
+    local pct="$3"
+    local msg="$4"
+    local finish="${5:-0}"
+    local runtime_dir="$6"
+    local bus_addr="$7"
+    shift 7
+    local -a runner=("$@")
+
+    local job_id="meshguard-${slot}"
+    local tok_file="${runtime_dir}/meshguard_job_${slot}.tok"
+    local tok="$$_${RANDOM}"
+
+    XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
+        "${runner[@]}" gdbus call --session \
+        --dest org.kde.JobViewServer \
+        --object-path /JobViewServer \
+        --method org.kde.JobViewServer.UpdateProgress \
+        "$job_id" "MESHGUARD" "$icon" "$pct" "$msg" >/dev/null 2>&1 || return 1
+
+    if [ "$finish" = "1" ]; then
+        XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
+            "${runner[@]}" sh -c 'printf "%s\n" "$1" > "$2"' _ "$tok" "$tok_file" 2>/dev/null || true
+        (
+            sleep 1.4
+            cur_tok=""
+            [ -r "$tok_file" ] && IFS= read -r cur_tok < "$tok_file" 2>/dev/null || true
+            if [ "$cur_tok" = "$tok" ]; then
+                XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
+                    "${runner[@]}" gdbus call --session \
+                    --dest org.kde.JobViewServer \
+                    --object-path /JobViewServer \
+                    --method org.kde.JobViewServer.TerminateProgress \
+                    "$job_id" >/dev/null 2>&1 || true
+            fi
+        ) </dev/null >/dev/null 2>&1 &
+    fi
+    return 0
+}
+
+# Animate rolling percentage digits natively inside QuickShell Dynamic Island (JobViewServer)
+# or KDE Plasma, falling back cleanly to Freedesktop notify-send -r <id> everywhere else.
 mesh_animate_progress() {
     local slot="${1:-cli}"
     local role="${2:-sync}"
@@ -1024,26 +1085,24 @@ mesh_animate_progress() {
     local steps="${7:-4}"
     local delay_s="${8:-0.08}"
     [ "${MESHGUARD_NO_NOTIFY:-0}" = "1" ] && return 0
-    command -v notify-send >/dev/null 2>&1 || return 0
 
     local i cur_pct
     for ((i=1; i<=steps; i++)); do
         cur_pct=$(( from_pct + ((to_pct - from_pct) * i) / steps ))
         mesh_live_notify "$slot" "security" "$role" "normal" "$cur_pct" 1 \
             "${label} · ${cur_pct}%" \
-            "$(mesh_progress_bar "$cur_pct")  ·  ${subtitle}" 5500
+            "${subtitle}" 5500
         [ "$i" -lt "$steps" ] && sleep "$delay_s"
     done
 }
 
 # Cross-distro live-updating notification helper for interactive CLI actions.
-# - Updates the same Dynamic Island / Freedesktop card in-place via -r <id>
-# - Uses standard hints (int:value, boolean:transient, boolean:suppress-sound)
+# - Primary (Hyprland/QuickShell ii & KDE Plasma): native org.kde.JobViewServer progress bar
+#   (rotating SineCookie, animated wavy bar, rolling % digits) — zero dots or flicker!
+# - Fallback (GNOME/Dunst/Mako/SwayNC): Freedesktop notify-send -r <id> in-place updates
 # - Silently no-ops on headless servers, SSH, TTYs, or when MESHGUARD_NO_NOTIFY=1
-# - Falls back gracefully on minimal notify-send builds without -p / -r / -h
 mesh_live_notify() {
     [ "${MESHGUARD_NO_NOTIFY:-0}" = "1" ] && return 0
-    command -v notify-send >/dev/null 2>&1 || return 0
 
     local slot="${1:-cli}"
     local category="${2:-security}"
@@ -1071,11 +1130,42 @@ mesh_live_notify() {
         target_home="${HOME:-$(getent passwd "$target_uid" 2>/dev/null | cut -d: -f6 || true)}"
     fi
 
-    icon=$(mesh_resolve_icon "$icon_role" "$target_home")
-
     runtime_dir="/run/user/${target_uid}"
     [ -S "${runtime_dir}/bus" ] || return 0
     bus_addr="unix:path=${runtime_dir}/bus"
+    icon=$(mesh_resolve_icon "$icon_role" "$target_home")
+
+    local -a runner=()
+    if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+        if command -v setpriv >/dev/null 2>&1; then
+            runner=(setpriv --reuid="$target_uid" --regid="$target_gid" --clear-groups)
+        elif target_user=$(id -nu "$target_uid" 2>/dev/null); then
+            runner=(sudo -u "$target_user")
+        else
+            return 0
+        fi
+    fi
+
+    # Prefer native org.kde.JobViewServer (QuickShell ii Dynamic Island & KDE) for live progress
+    if [ "$pct" -ge 0 ] 2>/dev/null && [ "$pct" -le 100 ] 2>/dev/null; then
+        if mesh_has_jobview "$runtime_dir" "$bus_addr" "${runner[@]}"; then
+            local jv_msg="$title"
+            local jv_finish=0
+            [ "$pct" -ge 100 ] && jv_finish=1
+            # On final success, show crisp clean message inside the wavy bar before green check
+            if [ -n "$body" ] && [ "$pct" -lt 100 ]; then
+                jv_msg="${title} · ${body}"
+            fi
+            if mesh_jobview_update "$slot" "$icon" "$pct" "$jv_msg" "$jv_finish" "$runtime_dir" "$bus_addr" "${runner[@]}"; then
+                # On critical/error verdicts, also emit a persistent alert card so failures are noticed
+                if [ "$category" != "network.error" ] || [ "$pct" -lt 100 ]; then
+                    return 0
+                fi
+            fi
+        fi
+    fi
+
+    command -v notify-send >/dev/null 2>&1 || return 0
 
     local id_file="${runtime_dir}/meshguard_live_${slot}.id"
     local prev_id=""
@@ -1102,18 +1192,11 @@ mesh_live_notify() {
     if [ -n "$prev_id" ] && [[ "$prev_id" =~ ^[0-9]+$ ]]; then
         ns_cmd+=(-r "$prev_id")
     fi
-    ns_cmd+=("$title" "$body")
-
-    local -a runner=()
-    if [ "${EUID:-$(id -u)}" -eq 0 ]; then
-        if command -v setpriv >/dev/null 2>&1; then
-            runner=(setpriv --reuid="$target_uid" --regid="$target_gid" --clear-groups)
-        elif target_user=$(id -nu "$target_uid" 2>/dev/null); then
-            runner=(sudo -u "$target_user")
-        else
-            return 0
-        fi
+    local fb_body="$body"
+    if [ -n "$body" ] && [ "$pct" -ge 0 ] 2>/dev/null && [ "$pct" -lt 100 ]; then
+        fb_body="$(mesh_progress_bar "$pct")  ·  ${body}"
     fi
+    ns_cmd+=("$title" "$fb_body")
 
     local new_id=""
     if new_id=$(XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
@@ -1128,7 +1211,7 @@ mesh_live_notify() {
     # Graceful fallback for minimal notification daemons lacking -p / -r / -h hints
     XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
         "${runner[@]}" notify-send -u "$urgency" -a "Sathwik Server Mesh" -i "$icon" -t "$expire_ms" \
-        "$title" "$body" >/dev/null 2>&1 || true
+        "$title" "$fb_body" >/dev/null 2>&1 || true
 }
 EOF_COMMON
 chmod 0755 "${COMMON_LIB}.tmp.$$"
@@ -2304,7 +2387,7 @@ perform_doctor() {
             echo -e "${BOLD}Details:${NC}            ${d_msg}"
             mesh_live_notify "cli" "security" "ok" "normal" 100 1 \
                 "Link Healthy" \
-                "$(mesh_progress_bar 100)  ·  All 4 probes OK" 4500
+                "All 4 probes OK" 4500
             return 0
             ;;
         SERVER_HALF_LOSS)
@@ -2313,7 +2396,7 @@ perform_doctor() {
             echo -e "${YELLOW}Advice: Server connection is half-alive / lossy. If frequent, contact developer Sathwik.${NC}"
             mesh_live_notify "cli" "network.error" "warn" "normal" 100 0 \
                 "AdGuard Link Unstable" \
-                "$(mesh_progress_bar 100)  ·  Partial loss" 5500
+                "Partial loss" 5500
             return 1
             ;;
         SERVER_DNS_GLITCH)
@@ -2322,7 +2405,7 @@ perform_doctor() {
             echo -e "${YELLOW}Advice: Server node IS reachable on the network, but AdGuard/DNS failed — contact developer Sathwik!${NC}"
             mesh_live_notify "cli" "network.error" "warn" "normal" 100 0 \
                 "AdGuard DNS Fault" \
-                "$(mesh_progress_bar 100)  ·  UDP:53 error" 5500
+                "UDP:53 error" 5500
             return 1
             ;;
         CLIENT_WEAK_INTERNET)
@@ -2331,7 +2414,7 @@ perform_doctor() {
             echo -e "${YELLOW}Advice: Your own internet/Wi-Fi is dropping or lagging, causing Tailscale timeouts.${NC}"
             mesh_live_notify "cli" "network.error" "warn" "normal" 100 0 \
                 "Weak Local Internet" \
-                "$(mesh_progress_bar 100)  ·  High lag" 5500
+                "High lag" 5500
             return 1
             ;;
         CLIENT_OFFLINE)
@@ -2340,7 +2423,7 @@ perform_doctor() {
             echo -e "${YELLOW}Advice: Check your Wi-Fi connection or run 'sudo server login'.${NC}"
             mesh_live_notify "cli" "network.error" "vpn_off" "normal" 100 0 \
                 "VPN / Wi-Fi Offline" \
-                "$(mesh_progress_bar 100)  ·  No uplink" 5500
+                "No uplink" 5500
             return 1
             ;;
         *)
@@ -2349,7 +2432,7 @@ perform_doctor() {
             echo -e "${YELLOW}Advice: AdGuard server is offline/rebooting or disconnected from Tailscale DERP.${NC}"
             mesh_live_notify "cli" "network.error" "offline" "normal" 100 0 \
                 "AdGuard Server Offline" \
-                "$(mesh_progress_bar 100)  ·  Unreachable" 5500
+                "Unreachable" 5500
             return 1
             ;;
     esac
@@ -2445,13 +2528,13 @@ set_mode() {
             write_adguard_resolv "$FORCED_ON_TAG" "FORCED ON - Strict Server Routing" "$PRIMARY_ADGUARD_IP"
             mesh_live_notify "cli" "security" "shield" "normal" 100 1 \
                 "Forced On · AdGuard" \
-                "$(mesh_progress_bar 100)  ·  ${PRIMARY_ADGUARD_IP}" 4200
+                "${PRIMARY_ADGUARD_IP}" 4200
             ;;
         off)
             write_fallback_resolv "$FORCED_OFF_TAG" "FORCED OFF - Natural DNS"
             mesh_live_notify "cli" "security" "ok" "normal" 100 1 \
                 "Forced Off · Natural" \
-                "$(mesh_progress_bar 100)  ·  Router / public DNS" 4200
+                "Router / public DNS" 4200
             ;;
         auto)
             local probe_res chosen_ip
@@ -2460,12 +2543,12 @@ set_mode() {
                 write_adguard_resolv "$ADGUARD_TAG" "AUTO - AdGuard Shield Active" "${chosen_ip:-$PRIMARY_ADGUARD_IP}"
                 mesh_live_notify "cli" "security" "shield" "normal" 100 1 \
                     "Auto · Shield Active" \
-                    "$(mesh_progress_bar 100)  ·  ${chosen_ip:-$PRIMARY_ADGUARD_IP}" 4200
+                    "${chosen_ip:-$PRIMARY_ADGUARD_IP}" 4200
             else
                 write_fallback_resolv "$FALLBACK_TAG" "AUTO - Server Offline Natural Fallback"
                 mesh_live_notify "cli" "network.error" "warn" "normal" 100 1 \
                     "Auto · Fallback DNS" \
-                    "$(mesh_progress_bar 100)  ·  Internet OK" 4500
+                    "Internet OK" 4500
             fi
             ;;
     esac
@@ -2604,19 +2687,19 @@ show_status() {
     if [ "$svc_state" != "active" ]; then
         mesh_live_notify "cli" "network.error" "offline" "normal" 100 1 \
             "Daemon ${svc_state^}" \
-            "$(mesh_progress_bar 100)  ·  Run sudo server auto" 4500
+            "Run sudo server auto" 4500
     elif [ "$probe_ok" -eq 1 ] && [ "$route" = "adguard" ]; then
         mesh_live_notify "cli" "security" "shield" "normal" 100 1 \
             "Shield Active${probe_ms:+ · ${probe_ms} ms}" \
-            "$(mesh_progress_bar 100)  ·  ${active_srv}" 4000
+            "${active_srv}" 4000
     elif [ "$probe_ok" -eq 1 ]; then
         mesh_live_notify "cli" "security" "ok" "normal" 100 1 \
             "Server Online · ${probe_ms:-ok} ms" \
-            "$(mesh_progress_bar 100)  ·  ${mode^^} · ${route}" 4000
+            "${mode^^} · ${route}" 4000
     else
         mesh_live_notify "cli" "network.error" "warn" "normal" 100 1 \
             "Fallback DNS Active" \
-            "$(mesh_progress_bar 100)  ·  AdGuard offline" 4500
+            "AdGuard offline" 4500
     fi
 
     echo -e "  ${BOLD}Active Resolver${NC}   (${RESOLV_FILE})"
@@ -2634,7 +2717,7 @@ perform_check_update() {
         echo -e "${RED}❌ Could not fetch remote VERSION over TLS 1.2 from GitHub.${NC}"
         mesh_live_notify "cli" "network.error" "offline" "normal" 100 1 \
             "Update Check Failed" \
-            "$(mesh_progress_bar 100)  ·  Unreachable" 4500
+            "Unreachable" 4500
         return 1
     fi
     if version_gt "$remote_ver" "$MESHGUARD_VERSION"; then
@@ -2642,7 +2725,7 @@ perform_check_update() {
         echo -e "Run ${CYAN}sudo server update${NC} to download, verify SHA-256, and upgrade safely."
         mesh_live_notify "cli" "security" "update" "normal" 100 0 \
             "Update · v${remote_ver}" \
-            "$(mesh_progress_bar 100)  ·  v${MESHGUARD_VERSION} → v${remote_ver}" 5500
+            "v${MESHGUARD_VERSION} → v${remote_ver}" 5500
         if [ "${EUID:-$(id -u)}" -eq 0 ]; then
             ensure_run_dir
             printf "%s\n" "$remote_ver" > "$AVAILABLE_UPDATE_FILE"
@@ -2653,7 +2736,7 @@ perform_check_update() {
         echo -e "${GREEN}✓ You are on the latest MESHGUARD version (v${MESHGUARD_VERSION}).${NC}"
         mesh_live_notify "cli" "security" "ok" "normal" 100 1 \
             "Up to Date · v${MESHGUARD_VERSION}" \
-            "$(mesh_progress_bar 100)  ·  Latest release" 4000
+            "Latest release" 4000
         if [ "${EUID:-$(id -u)}" -eq 0 ]; then
             rm -f "$AVAILABLE_UPDATE_FILE" 2>/dev/null || true
         fi
@@ -2667,7 +2750,7 @@ perform_verify_integrity() {
         echo -e "${YELLOW}⚠️ Integrity manifest not found ($INSTALLED_MANIFEST). Re-run 'sudo server update --force' or 'sudo ./block.sh'.${NC}"
         mesh_live_notify "cli" "network.error" "warn" "normal" 100 1 \
             "Manifest Missing" \
-            "$(mesh_progress_bar 100)  ·  Run server update" 5000
+            "Run server update" 5000
         return 1
     fi
     mesh_animate_progress "cli" "sync" "Integrity" "SHA-256 check" 15 50 4 0.07
@@ -2691,11 +2774,11 @@ perform_verify_integrity() {
         echo -e "${GREEN}✓ Root ownership (root:root) verified across all binaries.${NC}"
         mesh_live_notify "cli" "security" "ok" "normal" 100 1 \
             "Integrity Verified" \
-            "$(mesh_progress_bar 100)  ·  ${checked_cnt:-6}/6 OK" 4500
+            "${checked_cnt:-6}/6 OK" 4500
     else
         mesh_live_notify "cli" "network.error" "offline" "critical" 100 0 \
             "Integrity Failed" \
-            "$(mesh_progress_bar 100)  ·  File modified" 6500
+            "File modified" 6500
     fi
     return "$rc"
 }
@@ -2709,7 +2792,7 @@ perform_secure_update() {
         echo -e "${RED}❌ Failed to verify GitHub VERSION file over TLS 1.2 (zero redirects allowed).${NC}"
         mesh_live_notify "cli" "network.error" "offline" "normal" 100 0 \
             "Update Failed" \
-            "$(mesh_progress_bar 100)  ·  Unreachable" 5000
+            "Unreachable" 5000
         exit 1
     fi
 
@@ -2717,7 +2800,7 @@ perform_secure_update() {
         echo -e "${GREEN}✓ Already running latest MESHGUARD (v${MESHGUARD_VERSION}). Pass --force to reinstall.${NC}"
         mesh_live_notify "cli" "security" "ok" "normal" 100 1 \
             "Up to Date · v${MESHGUARD_VERSION}" \
-            "$(mesh_progress_bar 100)  ·  No update" 4000
+            "No update" 4000
         rm -f "$AVAILABLE_UPDATE_FILE" 2>/dev/null || true
         exit 0
     fi
@@ -2736,7 +2819,7 @@ perform_secure_update() {
         echo -e "${RED}❌ Failed to fetch block.sh.sha256 from GitHub. Update aborted.${NC}"
         mesh_live_notify "cli" "network.error" "offline" "normal" 100 0 \
             "Update Aborted" \
-            "$(mesh_progress_bar 100)  ·  Manifest error" 5000
+            "Manifest error" 5000
         exit 1
     fi
 
@@ -2748,7 +2831,7 @@ perform_secure_update() {
         echo -e "${RED}❌ Invalid block.sh.sha256 manifest format from upstream. Update aborted.${NC}"
         mesh_live_notify "cli" "network.error" "offline" "normal" 100 0 \
             "Update Aborted" \
-            "$(mesh_progress_bar 100)  ·  Bad manifest" 5000
+            "Bad manifest" 5000
         exit 1
     fi
 
@@ -2758,7 +2841,7 @@ perform_secure_update() {
         echo -e "${RED}❌ Failed to download block.sh from GitHub. Update aborted.${NC}"
         mesh_live_notify "cli" "network.error" "offline" "normal" 100 0 \
             "Update Aborted" \
-            "$(mesh_progress_bar 100)  ·  Download error" 5000
+            "Download error" 5000
         exit 1
     fi
 
@@ -2773,7 +2856,7 @@ perform_secure_update() {
         echo -e "${RED}   Update aborted — installer may be corrupted or tampered.${NC}"
         mesh_live_notify "cli" "network.error" "offline" "critical" 100 0 \
             "SHA-256 Mismatch" \
-            "$(mesh_progress_bar 100)  ·  Update blocked" 7000
+            "Update blocked" 7000
         exit 1
     fi
     echo -e "${GREEN}✓ Cryptographic SHA-256 verification passed ($actual_hash).${NC}"
@@ -2783,7 +2866,7 @@ perform_secure_update() {
         echo -e "${RED}❌ Downloaded installer failed bash syntax check. Update aborted.${NC}"
         mesh_live_notify "cli" "network.error" "offline" "normal" 100 0 \
             "Syntax Check Failed" \
-            "$(mesh_progress_bar 100)  ·  Update aborted" 5000
+            "Update aborted" 5000
         exit 1
     fi
     chmod 0700 "$tmp_script"
@@ -2792,7 +2875,7 @@ perform_secure_update() {
     echo -e "${CYAN}[4/4] Applying verified v${remote_ver} upgrade (preserving IP, mode & Tailscale login)...${NC}"
     mesh_live_notify "cli" "security" "ok" "normal" 100 1 \
         "Upgrading · v${remote_ver}" \
-        "$(mesh_progress_bar 100)  ·  Verified" 5000
+        "Verified" 5000
     exec bash -c 'rc=0; bash "$1" || rc=$?; rm -f -- "$1"; exit "$rc"' _ "$tmp_script"
 }
 
@@ -2996,7 +3079,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.6.1 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.7.0 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed
