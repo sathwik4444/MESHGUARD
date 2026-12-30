@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.9.1)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.10.0)
 # Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -676,7 +676,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.9.1"
+MESHGUARD_VERSION="2.10.0"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -1003,42 +1003,8 @@ mesh_progress_bar() {
     printf "%d%%" "$pct"
 }
 
-# Send a native mainstream center Dynamic Island pill via QuickShell (ii) `osd.pill` IPC.
-# - Renders right inside the center Dynamic Island (never overlaps side bubbles or sticks at 50%!)
-# - Auto-discovers WAYLAND_DISPLAY so it works identically both normally and under `sudo`.
-# - `state` is "on" (green), "off" (muted/error), or "" (neutral progress).
-mesh_qs_osd_pill() {
-    local icon="$1"
-    local label="$2"
-    local state="$3"
-    local target_home="$4"
-    local runtime_dir="$5"
-    local bus_addr="$6"
-    shift 6
-    local -a runner=("$@")
-
-    command -v qs >/dev/null 2>&1 || return 1
-    [ -d "${target_home}/.config/quickshell/ii" ] || return 1
-
-    local wl_disp="" wl_sock
-    for wl_sock in "${runtime_dir}"/wayland-[0-9]*; do
-        [ -S "$wl_sock" ] || continue
-        case "$wl_sock" in *.lock) continue ;; esac
-        wl_disp="${wl_sock##*/}"
-        break
-    done
-    [ -n "$wl_disp" ] || return 1
-
-    HOME="$target_home" \
-    XDG_RUNTIME_DIR="$runtime_dir" \
-    WAYLAND_DISPLAY="$wl_disp" \
-    DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
-    LC_ALL=C.UTF-8 \
-        "${runner[@]}" qs -c ii ipc call osd pill "$icon" "$label" "$state" >/dev/null 2>&1
-}
-
-# Send a real-value live step update to the center Dynamic Island (QuickShell osd.pill)
-# or Freedesktop notify-send -r <id> everywhere else. Zero fake percentages!
+# Send a real-value live step update via the unified clickable Dynamic Island card engine.
+# Zero fake percentages, zero passive truncated osd.pill!
 mesh_step_pill() {
     local slot="${1:-cli}"
     local category="${2:-security}"
@@ -1054,11 +1020,13 @@ mesh_step_pill() {
     mesh_live_notify "$slot" "$category" "$icon_role" "$urgency" "$pct" 1 "$title" "$body" 4500
 }
 
-# Cross-distro live-updating notification helper for interactive CLI actions.
-# - Primary (Hyprland/QuickShell ii): native center Dynamic Island `osd.pill` IPC
-#   (zero side-pill overlap, zero stuck jobs, exact Material Symbols, green on / red off states!)
-# - Fallback (GNOME/KDE/Dunst/Mako/SwayNC): Freedesktop notify-send -r <id> in-place updates
-# - Silently no-ops on headless servers, SSH, TTYs, or when MESHGUARD_NO_NOTIFY=1
+# Cross-distro unified live-updating notification helper for interactive CLI actions.
+# - Uses the exact same hover-expandable clickable card template across Hyprland/QuickShell ii,
+#   GNOME, KDE, Dunst, Mako, and SwayNC (no truncated passive osd.pill!).
+# - Intermediate steps update in-place silently via -r <id> using shared slot ID file.
+# - Final result cards dispatch notify_action.sh asynchronously so hovering expands directly
+#   into clickable terminal action pills ([ Status ] [ Doctor ], [ Verify ] [ Status ], etc.).
+# - Silently no-ops on headless servers, SSH, TTYs, or when MESHGUARD_NO_NOTIFY=1.
 mesh_live_notify() {
     [ "${MESHGUARD_NO_NOTIFY:-0}" = "1" ] && return 0
 
@@ -1104,33 +1072,24 @@ mesh_live_notify() {
         fi
     fi
 
-    # Primary on Hyprland/QuickShell ii: mainstream center Dynamic Island `osd.pill`
-    if mesh_is_quickshell_ii "$target_home"; then
-        local osd_state=""
-        local osd_label="$title"
-        if [ "$pct" -ge 100 ] 2>/dev/null; then
-            if [ "$category" = "network.error" ]; then
-                osd_state="off"
-            else
-                osd_state="on"
-            fi
-        fi
-        if [ -n "$body" ] && [ "$title" != "$body" ]; then
-            osd_label="${title} · ${body}"
-        fi
-        if mesh_qs_osd_pill "$icon" "$osd_label" "$osd_state" "$target_home" "$runtime_dir" "$bus_addr" "${runner[@]}"; then
-            # On final critical/error verdicts, also post an actionable notification card
-            if [ "$urgency" = "critical" ]; then
-                command -v notify-send >/dev/null 2>&1 || return 0
-            else
-                return 0
-            fi
+    # Final completed CLI cards use notify_action.sh so hovering opens clickable action pills!
+    if [ "$pct" -ge 100 ] 2>/dev/null && [ -x "${NOTIFY_ACTION_BIN:-/usr/local/lib/sathwik-mesh/notify_action.sh}" ] && command -v systemd-run >/dev/null 2>&1; then
+        local action_slot="$slot"
+        [ "$category" = "network.error" ] && [ "$slot" = "cli" ] && action_slot="doctor"
+        if HOME="$target_home" XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
+            "${runner[@]}" systemd-run --user --collect --quiet \
+                --working-directory="$target_home" \
+                --property=KillMode=process \
+                --unit="meshguard-notif-${action_slot}-${target_uid}-${RANDOM}" \
+                "${NOTIFY_ACTION_BIN:-/usr/local/lib/sathwik-mesh/notify_action.sh}" \
+                "$action_slot" "$urgency" "$title" "$body" >/dev/null 2>&1; then
+            return 0
         fi
     fi
 
     command -v notify-send >/dev/null 2>&1 || return 0
 
-    local id_file="${runtime_dir}/meshguard_live_${slot}.id"
+    local id_file="${runtime_dir}/meshguard_notif_${slot}.id"
     local prev_id=""
     if [ -r "$id_file" ]; then
         IFS= read -r prev_id < "$id_file" 2>/dev/null || true
@@ -1149,17 +1108,10 @@ mesh_live_notify() {
     if [ "$silent" = "1" ]; then
         ns_cmd+=(-h "boolean:suppress-sound:true")
     fi
-    if [ "$pct" -ge 0 ] 2>/dev/null && [ "$pct" -le 100 ] 2>/dev/null; then
-        ns_cmd+=(-h "int:value:${pct}")
-    fi
     if [ -n "$prev_id" ] && [[ "$prev_id" =~ ^[0-9]+$ ]]; then
         ns_cmd+=(-r "$prev_id")
     fi
-    local fb_body="$body"
-    if [ -n "$body" ] && [ "$pct" -ge 0 ] 2>/dev/null && [ "$pct" -lt 100 ]; then
-        fb_body="$body"
-    fi
-    ns_cmd+=("$title" "$fb_body")
+    ns_cmd+=("$title" "$body")
 
     local new_id=""
     if new_id=$(XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
@@ -1174,7 +1126,7 @@ mesh_live_notify() {
     # Graceful fallback for minimal notification daemons lacking -p / -r / -h hints
     XDG_RUNTIME_DIR="$runtime_dir" DBUS_SESSION_BUS_ADDRESS="$bus_addr" \
         "${runner[@]}" notify-send -u "$urgency" -a "Sathwik Server Mesh" -i "$icon" -t "$expire_ms" \
-        "$title" "$fb_body" >/dev/null 2>&1 || true
+        "$title" "$body" >/dev/null 2>&1 || true
 }
 EOF_COMMON
 chmod 0755 "${COMMON_LIB}.tmp.$$"
@@ -1246,6 +1198,10 @@ case "$SLOT" in
         NOTIF_CATEGORY="network.error"
         NOTIF_ROLE="warn"
         ;;
+    doctor)
+        NOTIF_CATEGORY="network.error"
+        NOTIF_ROLE="warn"
+        ;;
     update)
         NOTIF_CATEGORY="security"
         NOTIF_ROLE="update"
@@ -1310,7 +1266,7 @@ elif [ "$SLOT" = "verify" ]; then
         NS_ARGS+=(-r "$PREV_ID")
     fi
     NS_ARGS+=(-A "default=Verify" -A "status=Status")
-elif [ "$SLOT" = "anomaly" ] || [ "$NOTIF_CATEGORY" = "network.error" ]; then
+elif [ "$SLOT" = "anomaly" ] || [ "$SLOT" = "doctor" ] || [ "$NOTIF_CATEGORY" = "network.error" ]; then
     NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "$NOTIF_CATEGORY" -i "$NOTIF_ICON" -p)
     if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
         NS_ARGS+=(-r "$PREV_ID")
@@ -1557,7 +1513,7 @@ case "$action" in
             launch_terminal_action "tsup"
         elif [ "$SLOT" = "verify" ]; then
             launch_terminal_action "verify"
-        elif [ "$SLOT" = "anomaly" ] || [ "$NOTIF_CATEGORY" = "network.error" ]; then
+        elif [ "$SLOT" = "anomaly" ] || [ "$SLOT" = "doctor" ] || [ "$NOTIF_CATEGORY" = "network.error" ]; then
             launch_terminal_action "doctor"
         else
             launch_terminal_action "status"
@@ -3041,7 +2997,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.9.1 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.10.0 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed

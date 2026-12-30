@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.10.0] - 2026-12-31
+
+### ✨ Unified: Every Notification Is Now a Hover-Expandable Clickable Card
+- **Replaced Passive `osd.pill` with Unified Clickable Notification Cards**:
+  - *Root Cause:* QuickShell's `osd.pill` truncates text (`Server Online · 14 m...`) and is **not clickable** (hovering opens QuickShell's dashboard instead of action pills).
+  - *Fix:* Removed `mesh_qs_osd_pill` completely. All CLI final results (`Shield Active`, `Mode ON/OFF/AUTO`, `Healthy`, `Integrity OK`, `Up to Date`, errors) now dispatch through `notify_action.sh` using the **exact same sleek hover-expandable Material 3 card** as `Update Ready` — with directly clickable **`[ Status ] [ Doctor ]`**, **`[ Doctor ] [ Status ]`**, **`[ Verify ] [ Status ]`**, **`[ Connect ] [ Status ] [ Later ]`**, and **`[ Install ] [ Notes ] [ Later ]`** buttons!
+  - Intermediate checks (`Verify 1/6..6/6`, `Probing...`) update silently in-place via `-r <id>` on the shared `meshguard_notif_<slot>.id` file so zero duplicate cards appear.
+
+---
+
 ## [2.9.1] - 2026-12-31
 
 ### 🎨 Fixed: Duplicate Action Buttons in QuickShell Notification Cards
