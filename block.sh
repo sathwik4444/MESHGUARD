@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.10.0)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.10.1)
 # Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -676,7 +676,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.10.0"
+MESHGUARD_VERSION="2.10.1"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -1167,13 +1167,23 @@ USER_RUN="${XDG_RUNTIME_DIR:-/tmp}"
 PID_FILE="${USER_RUN}/meshguard_notif_${SLOT}.pid"
 ID_FILE="${USER_RUN}/meshguard_notif_${SLOT}.id"
 
-# Cancel any previous waiting notification helper for this same slot
+# Cancel any previous waiting notification helper for this same slot.
+# Guard with /proc/*/cmdline so a terminal emulator that replaced an earlier helper via exec
+# is NEVER accidentally killed when a command inside it triggers a new notification!
 if [ -f "$PID_FILE" ]; then
     IFS= read -r old_pids < "$PID_FILE" 2>/dev/null || true
     old_self="${old_pids%%:*}"
     old_ns="${old_pids#*:}"
-    [ -n "$old_ns" ] && [ "$old_ns" != "$old_self" ] && kill "$old_ns" 2>/dev/null || true
-    [ -n "$old_self" ] && [ "$old_self" != "$$" ] && kill "$old_self" 2>/dev/null || true
+    if [ -n "$old_ns" ] && [ "$old_ns" != "$old_self" ] && [ -r "/proc/${old_ns}/cmdline" ]; then
+        if tr '\0' ' ' < "/proc/${old_ns}/cmdline" 2>/dev/null | grep -q "notify-send"; then
+            kill "$old_ns" 2>/dev/null || true
+        fi
+    fi
+    if [ -n "$old_self" ] && [ "$old_self" != "$$" ] && [ -r "/proc/${old_self}/cmdline" ]; then
+        if tr '\0' ' ' < "/proc/${old_self}/cmdline" 2>/dev/null | grep -q "notify_action.sh"; then
+            kill "$old_self" 2>/dev/null || true
+        fi
+    fi
 fi
 
 NS_PID=""
@@ -1352,12 +1362,12 @@ if [ "\$AUTO_INSTALL" != "1" ]; then
     esac
 fi
 
-if [ "\$DO_UPDATE" -eq 1 ]; then
-    printf "\033[1;33m▲  Launching SHA-256 verified updater (sudo server update)...\033[0m\n\n"
-    sudo server update || true
-    printf "\n\033[0;32m✓ Updater finished! Press Ctrl+D or close this window when ready.\033[0m\n"
-fi
-exec env MESHGUARD_SKIP_FASTFETCH=1 "\${SHELL:-/bin/bash}" -i
+    if [ "\$DO_UPDATE" -eq 1 ]; then
+        printf "\033[1;33m▲  Launching SHA-256 verified updater (sudo server update)...\033[0m\n\n"
+        MESHGUARD_NO_NOTIFY=1 sudo server update || true
+        printf "\n\033[0;32m✓ Updater finished! Press Ctrl+D or close this window when ready.\033[0m\n"
+    fi
+    exec env MESHGUARD_SKIP_FASTFETCH=1 "\${SHELL:-/bin/bash}" -i
 EOF_TERM_UPD
             ;;
         tsup)
@@ -1382,36 +1392,40 @@ else
     sudo tailscale up --accept-dns=false || true
 fi
 printf "\n"
-server status || true
+MESHGUARD_NO_NOTIFY=1 server status || true
 exec env MESHGUARD_SKIP_FASTFETCH=1 "${SHELL:-/bin/bash}" -i
 EOF_TERM_TS
             ;;
         verify)
             cat << 'EOF_TERM_VER' >> "$term_script"
 printf "\033[2;37m$\033[0m \033[1;97mserver verify\033[0m\n\n"
-server verify || true
+MESHGUARD_NO_NOTIFY=1 server verify || true
 exec env MESHGUARD_SKIP_FASTFETCH=1 "${SHELL:-/bin/bash}" -i
 EOF_TERM_VER
             ;;
         doctor)
             cat << 'EOF_TERM_DOC' >> "$term_script"
 printf "\033[2;37m$\033[0m \033[1;97mserver doctor\033[0m\n"
-server doctor || true
+MESHGUARD_NO_NOTIFY=1 server doctor || true
 printf "\n\033[2;37m$\033[0m \033[1;97mserver status\033[0m\n"
-server status || true
+MESHGUARD_NO_NOTIFY=1 server status || true
 exec env MESHGUARD_SKIP_FASTFETCH=1 "${SHELL:-/bin/bash}" -i
 EOF_TERM_DOC
             ;;
         *)
             cat << 'EOF_TERM_STA' >> "$term_script"
 printf "\033[2;37m$\033[0m \033[1;97mserver status\033[0m\n"
-server status || true
+MESHGUARD_NO_NOTIFY=1 server status || true
 exec env MESHGUARD_SKIP_FASTFETCH=1 "${SHELL:-/bin/bash}" -i
 EOF_TERM_STA
             ;;
     esac
     chmod 0700 "$term_script"
     umask "$old_umask"
+    # Release our PID file BEFORE exec'ing the terminal emulator so future notifications
+    # on this same slot can NEVER kill the user's open terminal window!
+    rm -f -- "$PID_FILE" 2>/dev/null || true
+    NS_PID=""
 
     if command -v kgx >/dev/null 2>&1; then
         exec kgx -T "Sathwik Server Mesh" -e "$term_script"
@@ -2880,27 +2894,27 @@ case "$CMD" in
         cur_mode="auto"
         [ -f "$MODE_FILE" ] && IFS= read -r cur_mode < "$MODE_FILE" 2>/dev/null || true
         set_mode "$cur_mode"
-        show_status
+        MESHGUARD_NO_NOTIFY=1 show_status
         ;;
     on|--on)
         require_root_for_action "$@"
         ensure_tailscale_authenticated || true
         set_mode "on"
         echo -e "${GREEN}${BOLD}🔒 [SERVER ON]${NC} Forced DNS traffic through ${BOLD}$ADGUARD_IPS${NC}."
-        show_status
+        MESHGUARD_NO_NOTIFY=1 show_status
         ;;
     off|--off)
         require_root_for_action "$@"
         set_mode "off"
         echo -e "${YELLOW}${BOLD}🔓 [SERVER OFF]${NC} Switched to natural DNS (bypassing AdGuard server)."
-        show_status
+        MESHGUARD_NO_NOTIFY=1 show_status
         ;;
     auto|--auto)
         require_root_for_action "$@"
         ensure_tailscale_authenticated || true
         set_mode "auto"
         echo -e "${GREEN}${BOLD}🤖 [SERVER AUTO]${NC} Real-time adaptive DNS failover enabled!"
-        show_status
+        MESHGUARD_NO_NOTIFY=1 show_status
         ;;
     login|--login)
         require_root_for_action "$@"
@@ -2997,7 +3011,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.10.0 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.10.1 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed

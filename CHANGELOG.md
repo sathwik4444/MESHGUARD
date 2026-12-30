@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.10.1] - 2026-12-31
+
+### 🐛 Critical Fixes: Terminal Self-Kill Loop & Double-Notification Race
+- **Fixed Clicked Terminal (`kgx`) Closing After ~1 Second**:
+  - *Root Cause:* Clicking `[ Status ]` / `[ Doctor ]` / `[ Verify ]` / `[ Install ]` called `exec kgx ...`, which inherited the helper's PID inside `meshguard_notif_<slot>.pid`. When `server status` ran inside that new terminal, it spawned a new `notify_action.sh` which read the old PID and sent **`SIGTERM` directly to the user's open `kgx` terminal window!**
+  - *Triple-Layer Fix:*
+    1. Removes `$PID_FILE` **before** `exec`ing the terminal emulator.
+    2. Checks `/proc/<pid>/cmdline` so `notify_action.sh` only ever kills an actual `notify_action.sh` / `notify-send` process (never a terminal!).
+    3. Passes `MESHGUARD_NO_NOTIFY=1` to commands running inside the clicked terminal (no duplicate popups, leaves interactive shell normal afterward).
+- **Fixed Double Notification Race on `server on | off | auto | ip`**:
+  - Suppressed the redundant second notification from `show_status` after `set_mode` so each command emits exactly **one** clean, hover-expandable clickable card (no mid-morph cancellation inside QuickShell's Dynamic Island).
+
+---
+
 ## [2.10.0] - 2026-12-31
 
 ### ✨ Unified: Every Notification Is Now a Hover-Expandable Clickable Card
