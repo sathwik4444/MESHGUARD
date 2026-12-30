@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.9.0)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.9.1)
 # Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -676,7 +676,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.9.0"
+MESHGUARD_VERSION="2.9.1"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -1297,31 +1297,31 @@ if [ "$SLOT" = "update" ]; then
     if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
         NS_ARGS+=(-r "$PREV_ID")
     fi
-    NS_ARGS+=(-A "default=Install" -A "update=Install" -A "changelog=Notes" -A "later=Later")
+    NS_ARGS+=(-A "default=Install" -A "changelog=Notes" -A "later=Later")
 elif [ "$SLOT" = "tailscale" ]; then
     NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "$NOTIF_CATEGORY" -i "$NOTIF_ICON" -p)
     if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
         NS_ARGS+=(-r "$PREV_ID")
     fi
-    NS_ARGS+=(-A "default=Connect" -A "tsup=Connect" -A "status=Status" -A "later=Later")
+    NS_ARGS+=(-A "default=Connect" -A "status=Status" -A "later=Later")
 elif [ "$SLOT" = "verify" ]; then
     NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "$NOTIF_CATEGORY" -i "$NOTIF_ICON" -p)
     if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
         NS_ARGS+=(-r "$PREV_ID")
     fi
-    NS_ARGS+=(-A "default=Run Verify" -A "verify=Verify" -A "status=Status")
+    NS_ARGS+=(-A "default=Verify" -A "status=Status")
 elif [ "$SLOT" = "anomaly" ] || [ "$NOTIF_CATEGORY" = "network.error" ]; then
     NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "$NOTIF_CATEGORY" -i "$NOTIF_ICON" -p)
     if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
         NS_ARGS+=(-r "$PREV_ID")
     fi
-    NS_ARGS+=(-A "default=Run Doctor" -A "doctor=Doctor" -A "status=Status")
+    NS_ARGS+=(-A "default=Doctor" -A "status=Status")
 else
     NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "$NOTIF_CATEGORY" -i "$NOTIF_ICON" -p)
     if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
         NS_ARGS+=(-r "$PREV_ID")
     fi
-    NS_ARGS+=(-A "default=Status" -A "status=Status" -A "doctor=Doctor")
+    NS_ARGS+=(-A "default=Status" -A "doctor=Doctor")
 fi
 
 launch_terminal_action() {
@@ -1552,7 +1552,7 @@ case "$action" in
         ;;
     default)
         if [ "$SLOT" = "update" ]; then
-            launch_terminal_action "changelog"
+            launch_terminal_action "update"
         elif [ "$SLOT" = "tailscale" ]; then
             launch_terminal_action "tsup"
         elif [ "$SLOT" = "verify" ]; then
@@ -3041,7 +3041,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.9.0 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.9.1 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed

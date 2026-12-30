@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.9.1] - 2026-12-31
+
+### 🎨 Fixed: Duplicate Action Buttons in QuickShell Notification Cards
+- **Removed Duplicate `default` + Named Action Pills in `notify_action.sh`**:
+  - *Root Cause:* QuickShell displays the Freedesktop `default` action as a visible button pill alongside named actions, producing duplicates like `[ Status ] [ Status ] [ Doctor ]`.
+  - *Fix:* Deduplicated every notification card so each action appears once:
+    - Shield Active: `[ Status ] [ Doctor ]`
+    - Offline / Unstable / Anomaly: `[ Doctor ] [ Status ]`
+    - Tailscale is Off: `[ Connect ] [ Status ] [ Later ]`
+    - Update Ready: `[ Install ] [ Notes ] [ Later ]` (`Install` launches `sudo server update` directly)
+    - Integrity Failed: `[ Verify ] [ Status ]`
+
+---
+
 ## [2.9.0] - 2026-12-30
 
 ### ✨ Refined: Real Live Telemetry (Zero Fake `%`), Clean Banner & Direct Terminal Actions
