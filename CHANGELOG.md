@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.4] - 2026-12-30
+
+### 🐛 Fixed: Symmetric Failover/Recovery Notification State Machine & UI Typo
+- **Single-Source-of-Truth Transition Gate (`should_notify_route`)**:
+  - *Root Cause:* When `sathwik-dnsd` started and sent `AdGuard Shield Active` (`LAST_NOTIF_KIND="recover"`), a real `SERVER_OFFLINE` failover occurring within `180s` (e.g. `23:12:40` → `23:13:36`, 56s later) was silently suppressed by `NOTIF_COOLDOWN=180`.
+  - *Fix:* Any real state transition (`recover → failover`, `failover → recover`, or initial transition) now notifies **immediately** and replaces the previous notification card in-place, while repeated same-kind alerts remain throttled by `180s`.
+- **Fixed Missing `$` in `server status` Fault Diagnosis Line**:
+  - Corrected trailing literal `{NC}` to `${NC}` so diagnostic output renders cleanly without raw escape artifacts.
+
+---
+
 ## [2.4.3] - 2026-12-30
 
 ### 🎨 Refined: Clean Monochrome Notification Design (Dynamic Island Ready)

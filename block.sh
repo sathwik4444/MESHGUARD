@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.4.3)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.4.4)
 # Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -676,7 +676,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.4.3"
+MESHGUARD_VERSION="2.4.4"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -1728,6 +1728,19 @@ WARNED_FORCED_ON_OFFLINE=0
 LAST_NOTIF_TIME=0
 LAST_NOTIF_KIND=""
 NOTIF_COOLDOWN=180
+
+# Single source of truth for route notification throttling:
+# - Real state transitions (recover -> failover, failover -> recover, initial) ALWAYS fire immediately
+#   so Dynamic Island / GNOME never show a stale status after a fast drop or recovery.
+# - Repeated same-kind alerts are throttled by NOTIF_COOLDOWN (180s).
+should_notify_route() {
+    local target_kind="$1"
+    local now="$2"
+    if [ "$LAST_NOTIF_KIND" != "$target_kind" ]; then
+        return 0
+    fi
+    [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]
+}
 BOOT_GRACE_SEC=25
 BOOT_SILENT_NOTIFIED=0
 LAST_TS_DNS_FIX_TIME=0
@@ -1815,7 +1828,7 @@ while true; do
                         echo "[sathwik-dnsd] 🛡️ AdGuard Server ($VERIFIED_IP) verified ONLINE (${VERIFIED_MS} ms, RFC 1035 NOERROR). Switched to AdGuard DNS."
                         log_mesh_event "RECOVER" "HEALTHY" "$VERIFIED_IP" "${VERIFIED_MS:-0}" "Restored AdGuard Shield"
                         printf -v now '%(%s)T' -1
-                        if [ "$LAST_NOTIF_KIND" = "failover" ] || [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]; then
+                        if should_notify_route "recover" "$now"; then
                             notify_desktop_users "route" "security-high-symbolic" "normal" \
                                 "AdGuard Shield Active" \
                                 "Protected via ${VERIFIED_IP} · ${VERIFIED_MS} ms\nAll DNS queries are filtered cleanly."
@@ -1847,7 +1860,7 @@ while true; do
                         if [ $((now - DAEMON_START_TIME)) -lt "$BOOT_GRACE_SEC" ]; then
                             # Suppress noisy popup while Wi-Fi & Tailscale are still connecting right after boot
                             BOOT_SILENT_NOTIFIED=1
-                        elif [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]; then
+                        elif should_notify_route "failover" "$now"; then
                             emit_fault_notification
                             LAST_NOTIF_TIME=$now
                             LAST_NOTIF_KIND="failover"
@@ -2206,7 +2219,7 @@ show_status() {
     else
         echo -e "${RED}○ ${probe_out:-OFFLINE}${NC} (Daemon: ${last_probe})"
         if [ -n "$last_diag" ]; then
-            echo -e "  ${BOLD}Fault Diagnosis${NC}   ${YELLOW}[${last_diag%%|*}] ${last_diag#*|}{NC}"
+            echo -e "  ${BOLD}Fault Diagnosis${NC}   ${YELLOW}[${last_diag%%|*}] ${last_diag#*|}${NC}"
         fi
     fi
 
@@ -2543,7 +2556,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.4.3 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.4.4 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed
