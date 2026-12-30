@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.3] - 2026-12-30
+
+### 🎨 Refined: Clean Monochrome Notification Design (Dynamic Island Ready)
+- **Replaced Loud Image Badge with Theme-Native Symbolic Icons**:
+  - Removed the chunky gradient `meshguard-update.svg` badge from notification popups and switched all alerts to crisp monochrome Freedesktop symbolic icons (`security-high-symbolic`, `network-error-symbolic`, `dialog-warning-symbolic`, `software-update-available-symbolic`).
+  - Simplified `meshguard-update.svg` itself to a minimal transparent-background line-art shield vector.
+- **Executive-Grade Notification Copy**:
+  - Removed redundant `"Sathwik Server Mesh • "` prefixes from alert titles (since the app name already displays in the card header) and tightened body text to two concise, scannable lines with clear action buttons (`Open Status`, `Status`, `Doctor`, `Review & Install`, `Later`).
+
+---
+
 ## [2.4.2] - 2026-12-30
 
 ### 🔔 Fixed: Hyprland / QuickShell Dynamic Island Popups & Stale Recovery Card

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.4.2)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.4.3)
 # Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -676,7 +676,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.4.2"
+MESHGUARD_VERSION="2.4.3"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -963,27 +963,10 @@ mv -f "${COMMON_LIB}.tmp.$$" "$COMMON_LIB"
 # 4B. WRITE UPDATE NOTIFICATION VECTOR BADGE & ACTION HANDLER (notify_action.sh)
 # ------------------------------------------------------------------------------
 cat << 'EOF_ICON' > "${UPDATE_ICON_SVG}.tmp.$$"
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#09111E"/>
-      <stop offset="100%" stop-color="#11243E"/>
-    </linearGradient>
-    <linearGradient id="shield" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#10B981"/>
-    </linearGradient>
-    <linearGradient id="arrow" x1="0" y1="1" x2="0" y2="0">
-      <stop offset="0%" stop-color="#10B981"/>
-      <stop offset="100%" stop-color="#ECFDF5"/>
-    </linearGradient>
-  </defs>
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="3.5"/>
-  <path d="M64 22 L97 35.5 V64 C97 86 82.6 102.5 64 109 C45.4 102.5 31 86 31 64 V35.5 Z"
-        fill="#0F172A" stroke="url(#shield)" stroke-width="5" stroke-linejoin="round"/>
-  <path d="M64 39 L83 59 H71.5 V85 H56.5 V59 H45 Z" fill="url(#arrow)"/>
-  <circle cx="98" cy="30" r="13" fill="#F59E0B" fill-opacity="0.24"/>
-  <circle cx="98" cy="30" r="8.5" fill="#F59E0B" stroke="#09111E" stroke-width="2.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#E5E7EB" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 2.5 4.5 5.5v6c0 5 3.3 8.8 7.5 10 4.2-1.2 7.5-5 7.5-10v-6L12 2.5Z"/>
+  <path d="M12 15V8.5"/>
+  <path d="M9 11.2 12 8.2l3 3"/>
 </svg>
 EOF_ICON
 chmod 0644 "${UPDATE_ICON_SVG}.tmp.$$"
@@ -1027,45 +1010,50 @@ trap cleanup_ns EXIT INT TERM
 PREV_ID=""
 [ -f "$ID_FILE" ] && IFS= read -r PREV_ID < "$ID_FILE" 2>/dev/null || true
 
-# Use standards-compliant categories that never trigger desktop "silent" suppression
-# (shells like QuickShell/ii mute bare "-c network" as background noise).
+# Use standards-compliant categories & monochrome symbolic icons so notifications
+# render cleanly inside Dynamic Island / GNOME / KDE without loud image badges
+# or silent-section suppression (shells like QuickShell/ii mute bare "-c network").
 NOTIF_CATEGORY="security"
+NOTIF_ICON="security-high-symbolic"
 case "$SLOT" in
     anomaly)
         NOTIF_CATEGORY="network.error"
+        NOTIF_ICON="dialog-warning-symbolic"
         ;;
     update)
         NOTIF_CATEGORY="security"
+        NOTIF_ICON="software-update-available-symbolic"
         ;;
     *)
         case "$TITLE" in
-            *"Offline"*|*"Unstable"*|*"Bug"*|*"Down"*|*"Anomaly"*|*"Weak"*)
+            *"Offline"*|*"Unreachable"*|*"Down"*)
                 NOTIF_CATEGORY="network.error"
+                NOTIF_ICON="network-error-symbolic"
+                ;;
+            *"Unstable"*|*"Fault"*|*"Bug"*|*"Instability"*|*"Weak"*)
+                NOTIF_CATEGORY="network.error"
+                NOTIF_ICON="dialog-warning-symbolic"
                 ;;
             *)
                 NOTIF_CATEGORY="security"
+                NOTIF_ICON="security-high-symbolic"
                 ;;
         esac
         ;;
 esac
 
 if [ "$SLOT" = "update" ]; then
-    NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh · Updater" -c "$NOTIF_CATEGORY" -p -h boolean:resident:true)
-    if [ -f "$UPDATE_ICON_SVG" ]; then
-        NS_ARGS+=(-i "$UPDATE_ICON_SVG")
-    else
-        NS_ARGS+=(-i "software-update-available")
-    fi
+    NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh · Update" -c "$NOTIF_CATEGORY" -i "$NOTIF_ICON" -p -h boolean:resident:true)
     if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
         NS_ARGS+=(-r "$PREV_ID")
     fi
-    NS_ARGS+=(-A "default=Review & Install Update" -A "update=Install Now" -A "changelog=What's New" -A "later=Remind Later")
+    NS_ARGS+=(-A "default=Review & Install" -A "update=Install Now" -A "changelog=What's New" -A "later=Later")
 else
-    NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "$NOTIF_CATEGORY" -p)
+    NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "$NOTIF_CATEGORY" -i "$NOTIF_ICON" -p)
     if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
         NS_ARGS+=(-r "$PREV_ID")
     fi
-    NS_ARGS+=(-A "default=Open Status Terminal" -A "status=Server Status" -A "doctor=Run Doctor")
+    NS_ARGS+=(-A "default=Open Status" -A "status=Status" -A "doctor=Doctor")
 fi
 
 launch_terminal_action() {
@@ -1432,9 +1420,9 @@ check_updates_once_per_login() {
             fi
         fi
         if [ ! -f "$marker" ] || [ $((now - last_notif_ts)) -ge "$UPDATE_REMIND_INTERVAL" ]; then
-            notify_single_uid "$uid" "$runtime_dir" "update" "software-update-available" "normal" \
-                "Software Update Ready  •  v${avail_ver}" \
-                "<b>v${MESHGUARD_VERSION}  →  v${avail_ver}</b>  ·  SHA-256 Verified Release\n<i>Click to preview notes &amp; install via sudo server update</i>"
+            notify_single_uid "$uid" "$runtime_dir" "update" "software-update-available-symbolic" "normal" \
+                "Update Ready · v${avail_ver}" \
+                "v${MESHGUARD_VERSION} → v${avail_ver}  ·  SHA-256 verified\nClick to review release notes &amp; install."
             rm -f "${RUN_DIR}/update_notified_${uid}_"* 2>/dev/null || true
             printf "%s\n" "$now" > "$marker"
             chmod 0644 "$marker" 2>/dev/null || true
@@ -1663,29 +1651,29 @@ verify_server_health() {
 emit_fault_notification() {
     case "$LAST_FAULT_CLASS" in
         SERVER_DNS_GLITCH)
-            notify_desktop_users "route" "dialog-warning" "normal" \
-                "Sathwik Server Mesh • Server Bug Detected" \
-                "${LAST_FAULT_MSG} Fallback DNS active — contact developer Sathwik."
+            notify_desktop_users "route" "dialog-warning-symbolic" "normal" \
+                "AdGuard DNS Fault" \
+                "${LAST_FAULT_MSG}\nFallback DNS active — contact Sathwik if persistent."
             ;;
         SERVER_HALF_LOSS)
-            notify_desktop_users "route" "dialog-warning" "normal" \
-                "Sathwik Server Mesh • Unstable Server Link" \
-                "${LAST_FAULT_MSG} Fallback DNS active to keep browsing smooth — contact developer if persistent."
+            notify_desktop_users "route" "dialog-warning-symbolic" "normal" \
+                "AdGuard Link Unstable" \
+                "${LAST_FAULT_MSG}\nFallback DNS active to keep browsing smooth."
             ;;
         CLIENT_WEAK_INTERNET)
-            notify_desktop_users "route" "network-wireless" "normal" \
-                "Sathwik Server Mesh • Weak Laptop Internet" \
-                "${LAST_FAULT_MSG} Using local fallback DNS until your Wi-Fi stabilizes."
+            notify_desktop_users "route" "dialog-warning-symbolic" "normal" \
+                "Weak Local Internet" \
+                "${LAST_FAULT_MSG}\nUsing local fallback DNS until Wi-Fi stabilizes."
             ;;
         CLIENT_OFFLINE)
-            notify_desktop_users "route" "network-vpn" "normal" \
-                "Sathwik Server Mesh • Laptop VPN Offline" \
-                "${LAST_FAULT_MSG} Check Wi-Fi or run 'sudo server login'."
+            notify_desktop_users "route" "network-error-symbolic" "normal" \
+                "VPN / Wi-Fi Offline" \
+                "${LAST_FAULT_MSG}\nCheck Wi-Fi or run 'sudo server login'."
             ;;
         *)
-            notify_desktop_users "route" "network-offline" "normal" \
-                "Sathwik Server Mesh • Server Offline" \
-                "${LAST_FAULT_MSG} Internet stays active via natural fallback DNS."
+            notify_desktop_users "route" "network-error-symbolic" "normal" \
+                "AdGuard Server Offline" \
+                "${LAST_FAULT_MSG}\nFallback DNS active — internet uninterrupted."
             ;;
     esac
 }
@@ -1728,8 +1716,8 @@ record_failover_anomaly() {
         local amsg="${total} failovers in 15m — ${cause_hint}. Run 'server logs' to inspect."
         echo "[sathwik-dnsd] 🚨 ANOMALY [FLAP_STORM]: ${amsg}"
         log_mesh_event "ANOMALY" "FLAP_STORM" "$PRIMARY_ADGUARD_IP" "0" "$amsg"
-        notify_desktop_users "anomaly" "dialog-warning" "normal" \
-            "Sathwik Server Mesh • Connection Anomaly" \
+        notify_desktop_users "anomaly" "dialog-warning-symbolic" "normal" \
+            "Connection Instability" \
             "$amsg"
     fi
 }
@@ -1788,9 +1776,9 @@ while true; do
                 if [ "$WARNED_FORCED_ON_OFFLINE" -eq 0 ]; then
                     diagnose_adguard_fault
                     echo "[sathwik-dnsd] ⚠️ WARNING: Mode FORCED ON, fault=${LAST_FAULT_CLASS}: ${LAST_FAULT_MSG}"
-                    notify_desktop_users "route" "dialog-warning" "critical" \
-                        "Sathwik Server Mesh • Forced Route Down" \
-                        "${LAST_FAULT_MSG} Run 'server auto' to restore internet."
+                    notify_desktop_users "route" "dialog-warning-symbolic" "critical" \
+                        "Forced Route Unreachable" \
+                        "${LAST_FAULT_MSG}\nRun 'server auto' to restore internet."
                     WARNED_FORCED_ON_OFFLINE=1
                 fi
             else
@@ -1828,9 +1816,9 @@ while true; do
                         log_mesh_event "RECOVER" "HEALTHY" "$VERIFIED_IP" "${VERIFIED_MS:-0}" "Restored AdGuard Shield"
                         printf -v now '%(%s)T' -1
                         if [ "$LAST_NOTIF_KIND" = "failover" ] || [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]; then
-                            notify_desktop_users "route" "security-high" "normal" \
-                                "Sathwik Server Mesh • Shield Active" \
-                                "Protected via ${VERIFIED_IP} (${VERIFIED_MS} ms). All DNS queries are filtered cleanly."
+                            notify_desktop_users "route" "security-high-symbolic" "normal" \
+                                "AdGuard Shield Active" \
+                                "Protected via ${VERIFIED_IP} · ${VERIFIED_MS} ms\nAll DNS queries are filtered cleanly."
                             LAST_NOTIF_TIME=$now
                             LAST_NOTIF_KIND="recover"
                         fi
@@ -2555,7 +2543,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.4.2 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.4.3 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed
