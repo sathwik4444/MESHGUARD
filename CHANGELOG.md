@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.1] - 2026-12-30
+
+### 🎨 Fixed: Native Material Icons, Even Progress Meter & Zero Glyph Glitches
+- **Fixed Green "Person" Fallback Icon in QuickShell (`ii`) Dynamic Island**:
+  - *Root Cause:* QuickShell's `NotificationAppIcon.qml` falls back to `"person"` whenever a missing icon name contains hyphens (`view-refresh-symbolic`, `security-high-symbolic`).
+  - *Fix:* Added `mesh_resolve_icon` (auto-detects QuickShell `ii` vs other Linux desktops). Sends pure zero-collision Material Symbols (`verified_user`, `check_circle`, `sync`, `speed`, `warning`, `cloud_off`, `wifi_off`, `system_update`) on QuickShell `ii` and standard Freedesktop `-symbolic` icons on GNOME/KDE/Dunst/Mako/SwayNC.
+- **Fixed Ragged Progress Bar & Uneven Braille Spinner in `Google Sans Flex`**:
+  - Replaced misaligned box-drawing chars (`━`/`─`) with an even 6-dot progress meter (`● ● ● ◦ ◦ ◦`) and removed uneven Braille spinners (`⠦`) for razor-sharp native Dynamic Island polish.
+
+---
+
 ## [2.6.0] - 2026-12-30
 
 ### ✨ Added: Tailscale Boot Guard (18s) & Pixel-Perfect Dynamic Island Fit
