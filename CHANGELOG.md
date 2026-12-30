@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.0] - 2026-12-30
+
+### ✨ Added: Live Animated Dynamic Island Progress Notifications (Cross-Distro)
+- **Shared Live Notification Engine (`mesh_live_notify` + `mesh_progress_bar` in `common.sh`)**:
+  - Real-time, in-place morphing cards (`-r <id>`) with monochrome progress bars (`━━━━━───── 50%`), spinners (`⠋ ⠹ ⠼`), and completion ticks (`✓`) across:
+    - `server verify` (SHA-256 scan → root ownership audit → `✓ Integrity Verified`)
+    - `server status` (mesh probe → live latency/route status)
+    - `server doctor` (diagnostics → root-cause verdict)
+    - `server on | off | auto` (mode switch confirmation)
+    - `server check-update` & `server update` (4-stage TLS 1.2 + SHA-256 progress)
+  - Uses standard Freedesktop hints (`int:value`, `boolean:transient`, `boolean:suppress-sound`) so intermediate frames animate silently in Hyprland/QuickShell Dynamic Island, Dunst, Mako, SwayNC, GNOME, and KDE — with automatic graceful fallback to basic `notify-send` and silent no-op on headless/SSH Linux systems (`MESHGUARD_NO_NOTIFY=1` opt-out).
+- **Fixed Literal `\n` in Daemon Notifications**:
+  - Replaced double-quoted `\n` escapes with real ANSI-C newlines (`$'\n'`) across all `sathwik-dnsd` alert and update notifications.
+
+---
+
 ## [2.4.4] - 2026-12-30
 
 ### 🐛 Fixed: Symmetric Failover/Recovery Notification State Machine & UI Typo
