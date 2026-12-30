@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.10.1)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.11.0)
 # Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -676,7 +676,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.10.1"
+MESHGUARD_VERSION="2.11.0"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -1073,6 +1073,11 @@ mesh_live_notify() {
     fi
 
     # Final completed CLI cards use notify_action.sh so hovering opens clickable action pills!
+    # On QuickShell ii, skip intermediate pct<100 frames (QuickShell ignores -r popup re-triggering)
+    # and emit a single fresh, guaranteed-popup hover-expandable card with real final telemetry.
+    if mesh_is_quickshell_ii "$target_home" && [ "$pct" -lt 100 ] 2>/dev/null; then
+        return 0
+    fi
     if [ "$pct" -ge 100 ] 2>/dev/null && [ -x "${NOTIFY_ACTION_BIN:-/usr/local/lib/sathwik-mesh/notify_action.sh}" ] && command -v systemd-run >/dev/null 2>&1; then
         local action_slot="$slot"
         [ "$category" = "network.error" ] && [ "$slot" = "cli" ] && action_slot="doctor"
@@ -1192,8 +1197,28 @@ cleanup_ns() {
 }
 trap cleanup_ns EXIT INT TERM
 
+IS_QUICKSHELL_II=0
+[ -d "${HOME:-}/.config/quickshell/ii" ] && IS_QUICKSHELL_II=1
+
 PREV_ID=""
 [ -f "$ID_FILE" ] && IFS= read -r PREV_ID < "$ID_FILE" 2>/dev/null || true
+
+# QuickShell (ii) bug workaround (verified via qs log + notifications.json):
+# Passing "-r <old_id>" replaces the card silently in the Notification Center with a stale
+# timestamp and NEVER re-triggers the Dynamic Island popup! Closing the old card via standard
+# CloseNotification and sending a fresh notification guarantees an immediate popup EVERY time
+# while keeping zero duplicate cards in the Notification Center.
+if [ "$IS_QUICKSHELL_II" -eq 1 ] && [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
+    if command -v gdbus >/dev/null 2>&1; then
+        gdbus call --session \
+            --dest org.freedesktop.Notifications \
+            --object-path /org/freedesktop/Notifications \
+            --method org.freedesktop.Notifications.CloseNotification \
+            "$PREV_ID" >/dev/null 2>&1 || true
+    fi
+    rm -f -- "$ID_FILE" 2>/dev/null || true
+    PREV_ID=""
+fi
 
 # Resolve clean native icon: Material Symbols on QuickShell (ii) Dynamic Island
 # (avoids hyphenated icon names falling back to "person"), Freedesktop symbolic elsewhere.
@@ -1238,7 +1263,7 @@ case "$SLOT" in
         ;;
 esac
 
-if [ -d "${HOME:-}/.config/quickshell/ii" ]; then
+if [ "$IS_QUICKSHELL_II" -eq 1 ]; then
     case "$NOTIF_ROLE" in
         shield)  NOTIF_ICON="verified_user" ;;
         warn)    NOTIF_ICON="warning" ;;
@@ -3011,7 +3036,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.10.1 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.11.0 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed

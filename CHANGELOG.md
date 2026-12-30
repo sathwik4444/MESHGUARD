@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.11.0] - 2026-12-31
+
+### 🐛 Critical Fix: QuickShell Dynamic Island Silent Replace-ID (`-r`) Bug
+- **Fixed Popups Never Re-Appearing in the Dynamic Island**:
+  - *Root Cause (proven via `qs -c ii log` & `notifications.json`):* In QuickShell `ii`, sending `notify-send -r <old_id>` mutates an already-settled notification card **silently** in the Notification Center with a **stale timestamp** and **never fires the Dynamic Island popup timer** (`Test Replace 70` → zero popup; `Test Fresh` → immediate popup & timer!).
+  - *Fix:* On QuickShell `ii`, `notify_action.sh` cleanly dismisses the previous slot card via Freedesktop **`CloseNotification(old_id)`** (zero duplicates!) and emits a **fresh** clickable notification (no `-r`) so **every single** `Mode ON/OFF/AUTO`, `Shield Active`, `Server Offline`, `Tailscale is Off`, `Integrity OK`, `Healthy`, and `Update Ready` pops up immediately in the Dynamic Island with a `Just now` timestamp and hover-to-expand action buttons.
+  - Kept standard `-r <old_id>` in-place replacement on GNOME/KDE/Dunst/Mako/SwayNC.
+  - Skipped intermediate `pct < 100` CLI frames on QuickShell `ii` so commands emit one crisp, fresh clickable card instead of competing frames.
+
+---
+
 ## [2.10.1] - 2026-12-31
 
 ### 🐛 Critical Fixes: Terminal Self-Kill Loop & Double-Notification Race
