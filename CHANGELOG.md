@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.0] - 2026-12-30
+
+### ✨ Added: Tailscale Boot Guard (18s) & Pixel-Perfect Dynamic Island Fit
+- **Tailscale Off / Sign-In Auto-Detect After Boot (`check_tailscale_after_boot`)**:
+  - `18s` after boot/daemon start, `sathwik-dnsd` inspects `tailscale status --json` (`BackendState`) and `tailscaled`.
+  - If Tailscale is `Stopped`, `NeedsLogin`, or `DaemonDown`, it politely displays a **clickable desktop notification** (**`Tailscale is Off`** → **`Click to connect Sathwik Server`**) with **`Connect`**, **`Status`**, and **`Later`** buttons (reminds once per session / 6h snooze, and auto-resets when Tailscale reconnects).
+  - Clicking the notification opens your terminal cleanly and runs **`sudo tailscale up --accept-dns=false`** (or `--qr` if sign-in is needed, and starts `tailscaled` if stopped) so you just enter your sudo password!
+  - Suppresses duplicate generic `VPN / Wi-Fi Offline` alerts whenever Tailscale is off so you get one clean, actionable card.
+- **Pixel-Perfect Dynamic Island Layout & Rolling Digit Animations (`mesh_animate_progress`)**:
+  - Tuned every daemon & CLI notification to fit QuickShell `ii`'s exact **`380 × 60px`** contracted pill (`Title ≤ 26 chars`, single-line `Body ≤ 34 chars`, zero awkward wrapping or ellipsis!).
+  - Upgraded progress bar to a sleek 8-segment monochrome bar (`━━━━━━──`) with **rolling percentage digits** animating silently in-place inside the Dynamic Island pill (`10% → 20% → ... → 100% → ✓`).
+
+---
+
 ## [2.5.0] - 2026-12-30
 
 ### ✨ Added: Live Animated Dynamic Island Progress Notifications (Cross-Distro)

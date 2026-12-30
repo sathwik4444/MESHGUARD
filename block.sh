@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.5.0)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.6.0)
 # Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -676,7 +676,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.5.0"
+MESHGUARD_VERSION="2.6.0"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -955,18 +955,43 @@ EOF
     atomic_write_resolv "$content" "fallback" ""
 }
 
-# Build a crisp 10-segment monochrome progress bar for Dynamic Island & desktop notifications
+# Build a sleek 8-segment monochrome progress bar tuned for 380x60px Dynamic Island pills
 mesh_progress_bar() {
     local pct="${1:-0}"
     [ "$pct" -lt 0 ] 2>/dev/null && pct=0
     [ "$pct" -gt 100 ] 2>/dev/null && pct=100
-    local filled=$(( (pct + 5) / 10 ))
-    [ "$filled" -gt 10 ] && filled=10
-    local empty=$((10 - filled))
+    local filled=$(( (pct + 6) / 12 ))
+    [ "$filled" -gt 8 ] && filled=8
+    local empty=$((8 - filled))
     local bar="" i
     for ((i=0; i<filled; i++)); do bar="${bar}━"; done
     for ((i=0; i<empty; i++)); do bar="${bar}─"; done
-    printf "%s %d%%" "$bar" "$pct"
+    printf "%s" "$bar"
+}
+
+# Animate rolling percentage digits & bar in-place inside Dynamic Island (-r <id>, silent frames)
+mesh_animate_progress() {
+    local slot="${1:-cli}"
+    local icon="${2:-view-refresh-symbolic}"
+    local label="${3:-Working}"
+    local subtitle="${4:-Checking}"
+    local from_pct="${5:-0}"
+    local to_pct="${6:-100}"
+    local steps="${7:-4}"
+    local delay_s="${8:-0.08}"
+    [ "${MESHGUARD_NO_NOTIFY:-0}" = "1" ] && return 0
+    command -v notify-send >/dev/null 2>&1 || return 0
+
+    local -a spinners=("⠋" "⠹" "⠼" "⠦" "⠇")
+    local i cur_pct spin
+    for ((i=1; i<=steps; i++)); do
+        cur_pct=$(( from_pct + ((to_pct - from_pct) * i) / steps ))
+        spin="${spinners[$((i % 5))]}"
+        mesh_live_notify "$slot" "security" "$icon" "normal" "$cur_pct" 1 \
+            "${spin} ${label} · ${cur_pct}%" \
+            "$(mesh_progress_bar "$cur_pct")  ${subtitle}" 5500
+        [ "$i" -lt "$steps" ] && sleep "$delay_s"
+    done
 }
 
 # Cross-distro live-updating notification helper for interactive CLI actions.
@@ -1130,6 +1155,10 @@ case "$SLOT" in
         NOTIF_CATEGORY="security"
         NOTIF_ICON="software-update-available-symbolic"
         ;;
+    tailscale)
+        NOTIF_CATEGORY="security"
+        NOTIF_ICON="network-error-symbolic"
+        ;;
     *)
         case "$TITLE" in
             *"Offline"*|*"Unreachable"*|*"Down"*)
@@ -1153,13 +1182,19 @@ if [ "$SLOT" = "update" ]; then
     if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
         NS_ARGS+=(-r "$PREV_ID")
     fi
-    NS_ARGS+=(-A "default=Review & Install" -A "update=Install Now" -A "changelog=What's New" -A "later=Later")
+    NS_ARGS+=(-A "default=Install" -A "update=Install" -A "changelog=Notes" -A "later=Later")
+elif [ "$SLOT" = "tailscale" ]; then
+    NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "$NOTIF_CATEGORY" -i "$NOTIF_ICON" -p)
+    if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
+        NS_ARGS+=(-r "$PREV_ID")
+    fi
+    NS_ARGS+=(-A "default=Connect" -A "tsup=Connect" -A "status=Status" -A "later=Later")
 else
     NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "$NOTIF_CATEGORY" -i "$NOTIF_ICON" -p)
     if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
         NS_ARGS+=(-r "$PREV_ID")
     fi
-    NS_ARGS+=(-A "default=Open Status" -A "status=Status" -A "doctor=Doctor")
+    NS_ARGS+=(-A "default=Status" -A "status=Status" -A "doctor=Doctor")
 fi
 
 launch_terminal_action() {
@@ -1244,6 +1279,32 @@ if [ "\$DO_UPDATE" -eq 1 ]; then
 fi
 exec env MESHGUARD_SKIP_FASTFETCH=1 "\${SHELL:-/bin/bash}" -i
 EOF_TERM_UPD
+            ;;
+        tsup)
+            cat << 'EOF_TERM_TS' >> "$term_script"
+printf "\033[36m╭─ TAILSCALE CONNECT ────────────────────────────────────────╮\033[0m\n"
+printf "\033[36m│\033[0m  \033[1;97mConnect Tailscale to Sathwik Server Mesh\033[0m                  \033[36m│\033[0m\n"
+printf "\033[36m│\033[0m  \033[0;37mEnter your sudo password below to enable Tailscale.\033[0m       \033[36m│\033[0m\n"
+printf "\033[36m╰────────────────────────────────────────────────────────────╯\033[0m\n\n"
+if ! systemctl is-active --quiet tailscaled 2>/dev/null; then
+    printf "\033[1;33m▸ Starting tailscaled service...\033[0m\n"
+    sudo systemctl start tailscaled || true
+fi
+TS_STATE=""
+if command -v tailscale >/dev/null 2>&1; then
+    TS_STATE=$(tailscale status --json 2>/dev/null | sed -n 's/.*"BackendState"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+fi
+if [ "$TS_STATE" = "NeedsLogin" ] || [ "$TS_STATE" = "NeedsMachineAuth" ]; then
+    printf "\033[1;33m▸ Tailscale sign-in required — running: sudo tailscale up --accept-dns=false --qr\033[0m\n\n"
+    sudo tailscale up --accept-dns=false --qr || true
+else
+    printf "\033[1;32m▸ Running: sudo tailscale up --accept-dns=false\033[0m\n\n"
+    sudo tailscale up --accept-dns=false || true
+fi
+printf "\n"
+server status || true
+exec env MESHGUARD_SKIP_FASTFETCH=1 "${SHELL:-/bin/bash}" -i
+EOF_TERM_TS
             ;;
         doctor)
             cat << 'EOF_TERM_DOC' >> "$term_script"
@@ -1335,8 +1396,15 @@ case "$action" in
     changelog)
         launch_terminal_action "changelog"
         ;;
+    tsup)
+        launch_terminal_action "tsup"
+        ;;
     later)
-        printf "%(%s)T\n" -1 > "${USER_RUN}/meshguard_update_snoozed_at" 2>/dev/null || true
+        if [ "$SLOT" = "tailscale" ]; then
+            printf "%(%s)T\n" -1 > "${USER_RUN}/meshguard_ts_snoozed_at" 2>/dev/null || true
+        else
+            printf "%(%s)T\n" -1 > "${USER_RUN}/meshguard_update_snoozed_at" 2>/dev/null || true
+        fi
         exit 0
         ;;
     doctor)
@@ -1348,6 +1416,8 @@ case "$action" in
     default)
         if [ "$SLOT" = "update" ]; then
             launch_terminal_action "changelog"
+        elif [ "$SLOT" = "tailscale" ]; then
+            launch_terminal_action "tsup"
         else
             launch_terminal_action "status"
         fi
@@ -1528,8 +1598,94 @@ check_updates_once_per_login() {
         if [ ! -f "$marker" ] || [ $((now - last_notif_ts)) -ge "$UPDATE_REMIND_INTERVAL" ]; then
             notify_single_uid "$uid" "$runtime_dir" "update" "software-update-available-symbolic" "normal" \
                 "Update Ready · v${avail_ver}" \
-                $'v'"${MESHGUARD_VERSION}"$' → v'"${avail_ver}"$'  ·  SHA-256 verified\nClick to review release notes &amp; install.'
+                "v${MESHGUARD_VERSION} → v${avail_ver} · Click to install"
             rm -f "${RUN_DIR}/update_notified_${uid}_"* 2>/dev/null || true
+            printf "%s\n" "$now" > "$marker"
+            chmod 0644 "$marker" 2>/dev/null || true
+        fi
+    done
+}
+
+# Detect Tailscale backend state cleanly 18s after boot/daemon start.
+# If Tailscale is off or needs sign-in, politely notify the user with a one-click
+# action that opens a terminal running "sudo tailscale up --accept-dns=false".
+TAILSCALE_BOOT_DELAY=18
+LAST_TS_CHECK_TIME=0
+TS_CHECK_INTERVAL=15
+
+get_tailscale_backend_state() {
+    command -v tailscale >/dev/null 2>&1 || { echo "Missing"; return 0; }
+    if ! systemctl is-active --quiet tailscaled 2>/dev/null; then
+        echo "DaemonDown"
+        return 0
+    fi
+    local state=""
+    state=$(tailscale status --json 2>/dev/null | sed -n 's/.*"BackendState"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+    if [ -n "$state" ]; then
+        echo "$state"
+        return 0
+    fi
+    if tailscale ip -4 >/dev/null 2>&1; then
+        echo "Running"
+    else
+        echo "Stopped"
+    fi
+}
+
+check_tailscale_after_boot() {
+    local now=0
+    printf -v now '%(%s)T' -1
+    [ $((now - DAEMON_START_TIME)) -ge "$TAILSCALE_BOOT_DELAY" ] || return 0
+    [ $((now - LAST_TS_CHECK_TIME)) -ge "$TS_CHECK_INTERVAL" ] || return 0
+    LAST_TS_CHECK_TIME=$now
+
+    local ts_state
+    ts_state=$(get_tailscale_backend_state)
+    if [ "$ts_state" = "Running" ] || [ "$ts_state" = "Missing" ]; then
+        rm -f "${RUN_DIR}/tailscale_notified_"* 2>/dev/null || true
+        return 0
+    fi
+
+    local ts_title="Tailscale is Off"
+    local ts_body="Click to connect Sathwik Server"
+    case "$ts_state" in
+        NeedsLogin|NeedsMachineAuth)
+            ts_title="Tailscale Sign-In Needed"
+            ts_body="Click to sign in to the mesh"
+            ;;
+        DaemonDown)
+            ts_title="Tailscale Service Off"
+            ts_body="Click to start & connect mesh"
+            ;;
+    esac
+
+    local runtime_dir uid bus_sig marker snooze_file last_notif_ts=0 snooze_ts=0
+    for runtime_dir in /run/user/[0-9]*; do
+        [ -d "$runtime_dir" ] || continue
+        [ -S "${runtime_dir}/bus" ] || continue
+        uid="${runtime_dir##*/}"
+        [ "$uid" -ge 1000 ] 2>/dev/null || continue
+        [ "$uid" -lt 65000 ] 2>/dev/null || continue
+
+        bus_sig=$(stat -c '%i_%Y' "${runtime_dir}/bus" 2>/dev/null || echo "session")
+        marker="${RUN_DIR}/tailscale_notified_${uid}_${bus_sig}"
+        snooze_file="${runtime_dir}/meshguard_ts_snoozed_at"
+        last_notif_ts=0
+        if [ -f "$marker" ]; then
+            IFS= read -r last_notif_ts < "$marker" 2>/dev/null || true
+            [[ "$last_notif_ts" =~ ^[0-9]+$ ]] || last_notif_ts=0
+        fi
+        if [ -f "$snooze_file" ]; then
+            snooze_ts=0
+            IFS= read -r snooze_ts < "$snooze_file" 2>/dev/null || true
+            if [[ "$snooze_ts" =~ ^[0-9]+$ ]] && [ "$snooze_ts" -gt "$last_notif_ts" ]; then
+                last_notif_ts="$snooze_ts"
+            fi
+        fi
+        if [ ! -f "$marker" ] || [ $((now - last_notif_ts)) -ge "$UPDATE_REMIND_INTERVAL" ]; then
+            notify_single_uid "$uid" "$runtime_dir" "tailscale" "network-error-symbolic" "normal" \
+                "$ts_title" "$ts_body"
+            rm -f "${RUN_DIR}/tailscale_notified_${uid}_"* 2>/dev/null || true
             printf "%s\n" "$now" > "$marker"
             chmod 0644 "$marker" 2>/dev/null || true
         fi
@@ -1759,27 +1915,33 @@ emit_fault_notification() {
         SERVER_DNS_GLITCH)
             notify_desktop_users "route" "dialog-warning-symbolic" "normal" \
                 "AdGuard DNS Fault" \
-                "${LAST_FAULT_MSG}"$'\n'"Fallback DNS active — contact Sathwik if persistent."
+                "UDP:53 error · Fallback DNS active"
             ;;
         SERVER_HALF_LOSS)
             notify_desktop_users "route" "dialog-warning-symbolic" "normal" \
                 "AdGuard Link Unstable" \
-                "${LAST_FAULT_MSG}"$'\n'"Fallback DNS active to keep browsing smooth."
+                "Packet loss · Fallback DNS active"
             ;;
         CLIENT_WEAK_INTERNET)
             notify_desktop_users "route" "dialog-warning-symbolic" "normal" \
                 "Weak Local Internet" \
-                "${LAST_FAULT_MSG}"$'\n'"Using local fallback DNS until Wi-Fi stabilizes."
+                "High lag · Local fallback active"
             ;;
         CLIENT_OFFLINE)
+            local ts_now
+            ts_now=$(get_tailscale_backend_state)
+            if [ "$ts_now" != "Running" ] && [ "$ts_now" != "Missing" ]; then
+                # Let the dedicated polite Tailscale connect card handle this cleanly
+                return 0
+            fi
             notify_desktop_users "route" "network-error-symbolic" "normal" \
                 "VPN / Wi-Fi Offline" \
-                "${LAST_FAULT_MSG}"$'\n'"Check Wi-Fi or run 'sudo server login'."
+                "No uplink · Check Wi-Fi or login"
             ;;
         *)
             notify_desktop_users "route" "network-error-symbolic" "normal" \
                 "AdGuard Server Offline" \
-                "${LAST_FAULT_MSG}"$'\n'"Fallback DNS active — internet uninterrupted."
+                "Fallback DNS active · Internet OK"
             ;;
     esac
 }
@@ -1937,7 +2099,7 @@ while true; do
                         if should_notify_route "recover" "$now"; then
                             notify_desktop_users "route" "security-high-symbolic" "normal" \
                                 "AdGuard Shield Active" \
-                                "Protected via ${VERIFIED_IP} · ${VERIFIED_MS} ms"$'\n'"All DNS queries are filtered cleanly."
+                                "${VERIFIED_IP} · ${VERIFIED_MS} ms · Filtered"
                             LAST_NOTIF_TIME=$now
                             LAST_NOTIF_KIND="recover"
                         fi
@@ -1994,6 +2156,7 @@ while true; do
             ;;
     esac
 
+    check_tailscale_after_boot
     check_updates_once_per_login
     IFS= read -r -t "$SLEEP_SEC" -u 8 _ 2>/dev/null || true
 done
@@ -2064,20 +2227,19 @@ live_dns_verify() {
 perform_doctor() {
     echo -e "\n${BOLD}🩺 SATHWIK SERVER MESH — FAULT DIAGNOSTIC (v${MESHGUARD_VERSION})${NC}"
     echo -e "${BOLD}Target Endpoint(s):${NC} $ADGUARD_IPS"
-    mesh_live_notify "cli" "security" "view-refresh-symbolic" "normal" 25 1 \
-        "⠋ Running Mesh Diagnostics…" \
-        "$(mesh_progress_bar 25)"$'\n'"Probing Tailscale & ${ADGUARD_IPS}" 8000
+    mesh_animate_progress "cli" "view-refresh-symbolic" "Diagnosing" "Probing mesh" 10 45 3 0.06
     local diag_out d_class d_msg
     diag_out=$(python3 "$PROBE_PY" --diagnose "$ADGUARD_IPS" 2>/dev/null || true)
     d_class="${diag_out%%|*}"
     d_msg="${diag_out#*|}"
+    mesh_animate_progress "cli" "view-refresh-symbolic" "Diagnosing" "Analyzing result" 60 95 2 0.05
     case "$d_class" in
         HEALTHY)
             echo -e "${BOLD}Verdict:${NC}            ${GREEN}✓ HEALTHY${NC}"
             echo -e "${BOLD}Details:${NC}            ${d_msg}"
             mesh_live_notify "cli" "security" "object-select-symbolic" "normal" 100 1 \
                 "✓ Link Healthy" \
-                "$(mesh_progress_bar 100)"$'\n'"${d_msg}" 5000
+                "$(mesh_progress_bar 100)  All 4 probes OK" 4500
             return 0
             ;;
         SERVER_HALF_LOSS)
@@ -2086,7 +2248,7 @@ perform_doctor() {
             echo -e "${YELLOW}Advice: Server connection is half-alive / lossy. If frequent, contact developer Sathwik.${NC}"
             mesh_live_notify "cli" "network.error" "dialog-warning-symbolic" "normal" 100 0 \
                 "! AdGuard Link Unstable" \
-                "$(mesh_progress_bar 100)"$'\n'"${d_msg}" 6000
+                "$(mesh_progress_bar 100)  Partial packet loss" 5500
             return 1
             ;;
         SERVER_DNS_GLITCH)
@@ -2095,7 +2257,7 @@ perform_doctor() {
             echo -e "${YELLOW}Advice: Server node IS reachable on the network, but AdGuard/DNS failed — contact developer Sathwik!${NC}"
             mesh_live_notify "cli" "network.error" "dialog-warning-symbolic" "normal" 100 0 \
                 "! AdGuard DNS Fault" \
-                "$(mesh_progress_bar 100)"$'\n'"${d_msg}" 6000
+                "$(mesh_progress_bar 100)  UDP:53 glitch detected" 5500
             return 1
             ;;
         CLIENT_WEAK_INTERNET)
@@ -2104,7 +2266,7 @@ perform_doctor() {
             echo -e "${YELLOW}Advice: Your own internet/Wi-Fi is dropping or lagging, causing Tailscale timeouts.${NC}"
             mesh_live_notify "cli" "network.error" "dialog-warning-symbolic" "normal" 100 0 \
                 "! Weak Local Internet" \
-                "$(mesh_progress_bar 100)"$'\n'"${d_msg}" 6000
+                "$(mesh_progress_bar 100)  High Wi-Fi lag" 5500
             return 1
             ;;
         CLIENT_OFFLINE)
@@ -2113,7 +2275,7 @@ perform_doctor() {
             echo -e "${YELLOW}Advice: Check your Wi-Fi connection or run 'sudo server login'.${NC}"
             mesh_live_notify "cli" "network.error" "network-error-symbolic" "normal" 100 0 \
                 "✗ VPN / Wi-Fi Offline" \
-                "$(mesh_progress_bar 100)"$'\n'"${d_msg}" 6000
+                "$(mesh_progress_bar 100)  Check Wi-Fi or login" 5500
             return 1
             ;;
         *)
@@ -2122,7 +2284,7 @@ perform_doctor() {
             echo -e "${YELLOW}Advice: AdGuard server is offline/rebooting or disconnected from Tailscale DERP.${NC}"
             mesh_live_notify "cli" "network.error" "network-error-symbolic" "normal" 100 0 \
                 "✗ AdGuard Server Offline" \
-                "$(mesh_progress_bar 100)"$'\n'"${d_msg:-Server unreachable on mesh and port 53.}" 6000
+                "$(mesh_progress_bar 100)  Unreachable on port 53" 5500
             return 1
             ;;
     esac
@@ -2209,9 +2371,7 @@ signal_daemon() {
 
 set_mode() {
     local target_mode="$1"
-    mesh_live_notify "cli" "security" "view-refresh-symbolic" "normal" 40 1 \
-        "⠋ Switching Route (${target_mode^^})…" \
-        "$(mesh_progress_bar 40)"$'\n'"Updating /etc/resolv.conf & daemon state" 5000
+    mesh_animate_progress "cli" "view-refresh-symbolic" "Mode ${target_mode^^}" "Updating route" 15 60 3 0.06
     install -d -m 0755 -o root -g root "$STATE_DIR"
     printf "%s\n" "$target_mode" > "$MODE_FILE"
     chmod 0644 "$MODE_FILE"
@@ -2220,13 +2380,13 @@ set_mode() {
             write_adguard_resolv "$FORCED_ON_TAG" "FORCED ON - Strict Server Routing" "$PRIMARY_ADGUARD_IP"
             mesh_live_notify "cli" "security" "security-high-symbolic" "normal" 100 1 \
                 "✓ Forced On · AdGuard" \
-                "$(mesh_progress_bar 100)"$'\n'"All DNS locked to ${PRIMARY_ADGUARD_IP}" 4500
+                "$(mesh_progress_bar 100)  Locked to ${PRIMARY_ADGUARD_IP}" 4200
             ;;
         off)
             write_fallback_resolv "$FORCED_OFF_TAG" "FORCED OFF - Natural DNS"
             mesh_live_notify "cli" "security" "object-select-symbolic" "normal" 100 1 \
-                "✓ Forced Off · Natural DNS" \
-                "$(mesh_progress_bar 100)"$'\n'"Bypassing AdGuard server cleanly" 4500
+                "✓ Forced Off · Natural" \
+                "$(mesh_progress_bar 100)  Using router / public DNS" 4200
             ;;
         auto)
             local probe_res chosen_ip
@@ -2234,13 +2394,13 @@ set_mode() {
                 chosen_ip=$(printf "%s" "$probe_res" | sed -n 's/.*via \([0-9.]*\),.*/\1/p')
                 write_adguard_resolv "$ADGUARD_TAG" "AUTO - AdGuard Shield Active" "${chosen_ip:-$PRIMARY_ADGUARD_IP}"
                 mesh_live_notify "cli" "security" "security-high-symbolic" "normal" 100 1 \
-                    "✓ Auto Failover · Shield Active" \
-                    "$(mesh_progress_bar 100)"$'\n'"Protected via ${chosen_ip:-$PRIMARY_ADGUARD_IP}" 4500
+                    "✓ Auto · Shield Active" \
+                    "$(mesh_progress_bar 100)  ${chosen_ip:-$PRIMARY_ADGUARD_IP}" 4200
             else
                 write_fallback_resolv "$FALLBACK_TAG" "AUTO - Server Offline Natural Fallback"
                 mesh_live_notify "cli" "network.error" "dialog-warning-symbolic" "normal" 100 1 \
-                    "! Auto Failover · Fallback DNS" \
-                    "$(mesh_progress_bar 100)"$'\n'"AdGuard offline — internet stays active" 4500
+                    "! Auto · Fallback DNS" \
+                    "$(mesh_progress_bar 100)  Internet stays active" 4500
             fi
             ;;
     esac
@@ -2354,9 +2514,7 @@ show_status() {
     esac
 
     echo -ne "  ${BOLD}RFC 1035 Probe${NC}    "
-    mesh_live_notify "cli" "security" "network-transmit-receive-symbolic" "normal" 45 1 \
-        "⠋ Checking Mesh Status…" \
-        "$(mesh_progress_bar 45)"$'\n'"Probing ${ADGUARD_IPS} · mode ${mode^^}" 6000
+    mesh_animate_progress "cli" "network-transmit-receive-symbolic" "Status" "Probing DNS" 15 55 3 0.05
     local probe_out last_diag="" probe_ok=0 probe_ms=""
     [ -f "$LAST_DIAG_FILE" ] && IFS= read -r last_diag < "$LAST_DIAG_FILE" 2>/dev/null || true
     if probe_out=$(live_dns_verify 2>/dev/null); then
@@ -2381,19 +2539,19 @@ show_status() {
     if [ "$svc_state" != "active" ]; then
         mesh_live_notify "cli" "network.error" "network-error-symbolic" "normal" 100 1 \
             "✗ Daemon ${svc_state^}" \
-            "$(mesh_progress_bar 100)"$'\n'"Run 'sudo server auto' to start" 4500
+            "$(mesh_progress_bar 100)  Run sudo server auto" 4500
     elif [ "$probe_ok" -eq 1 ] && [ "$route" = "adguard" ]; then
         mesh_live_notify "cli" "security" "security-high-symbolic" "normal" 100 1 \
             "✓ Shield Active${probe_ms:+ · ${probe_ms} ms}" \
-            "$(mesh_progress_bar 100)"$'\n'"${active_srv} · ${mode^^} mode" 4000
+            "$(mesh_progress_bar 100)  ${active_srv} · ${mode^^}" 4000
     elif [ "$probe_ok" -eq 1 ]; then
         mesh_live_notify "cli" "security" "object-select-symbolic" "normal" 100 1 \
-            "✓ Server Online · ${mode^^}" \
-            "$(mesh_progress_bar 100)"$'\n'"AdGuard reachable (${probe_ms:-ok} ms) · Route: ${route}" 4000
+            "✓ Server Online · ${probe_ms:-ok} ms" \
+            "$(mesh_progress_bar 100)  Mode: ${mode^^} · ${route}" 4000
     else
         mesh_live_notify "cli" "network.error" "dialog-warning-symbolic" "normal" 100 1 \
-            "! Natural Fallback Active" \
-            "$(mesh_progress_bar 100)"$'\n'"AdGuard offline · Internet stays up" 4500
+            "! Fallback DNS Active" \
+            "$(mesh_progress_bar 100)  AdGuard offline" 4500
     fi
 
     echo -e "  ${BOLD}Active Resolver${NC}   (${RESOLV_FILE})"
@@ -2405,23 +2563,21 @@ show_status() {
 
 perform_check_update() {
     echo -e "${CYAN}🔎 Checking pinned origin (${UPDATE_REPO_BASE})...${NC}"
-    mesh_live_notify "cli" "security" "view-refresh-symbolic" "normal" 35 1 \
-        "⠋ Checking for Updates…" \
-        "$(mesh_progress_bar 35)"$'\n'"Querying GitHub TLS 1.2 origin" 6000
+    mesh_animate_progress "cli" "view-refresh-symbolic" "Updates" "Checking GitHub" 15 60 3 0.06
     local remote_ver
     if ! remote_ver=$(fetch_remote_version); then
         echo -e "${RED}❌ Could not fetch remote VERSION over TLS 1.2 from GitHub.${NC}"
         mesh_live_notify "cli" "network.error" "dialog-error-symbolic" "normal" 100 1 \
             "✗ Update Check Failed" \
-            "$(mesh_progress_bar 100)"$'\n'"Could not reach GitHub over TLS 1.2" 4500
+            "$(mesh_progress_bar 100)  GitHub unreachable" 4500
         return 1
     fi
     if version_gt "$remote_ver" "$MESHGUARD_VERSION"; then
         echo -e "${YELLOW}⬆️ Update available: v${MESHGUARD_VERSION} -> v${remote_ver}${NC}"
         echo -e "Run ${CYAN}sudo server update${NC} to download, verify SHA-256, and upgrade safely."
         mesh_live_notify "cli" "security" "software-update-available-symbolic" "normal" 100 0 \
-            "↑ Update Ready · v${remote_ver}" \
-            "$(mesh_progress_bar 100)"$'\n'"v${MESHGUARD_VERSION} → v${remote_ver} · Run sudo server update" 6000
+            "↑ Update · v${remote_ver}" \
+            "$(mesh_progress_bar 100)  v${MESHGUARD_VERSION} → v${remote_ver}" 5500
         if [ "${EUID:-$(id -u)}" -eq 0 ]; then
             ensure_run_dir
             printf "%s\n" "$remote_ver" > "$AVAILABLE_UPDATE_FILE"
@@ -2432,7 +2588,7 @@ perform_check_update() {
         echo -e "${GREEN}✓ You are on the latest MESHGUARD version (v${MESHGUARD_VERSION}).${NC}"
         mesh_live_notify "cli" "security" "object-select-symbolic" "normal" 100 1 \
             "✓ Up to Date · v${MESHGUARD_VERSION}" \
-            "$(mesh_progress_bar 100)"$'\n'"Running latest verified release" 4000
+            "$(mesh_progress_bar 100)  Latest release" 4000
         if [ "${EUID:-$(id -u)}" -eq 0 ]; then
             rm -f "$AVAILABLE_UPDATE_FILE" 2>/dev/null || true
         fi
@@ -2445,14 +2601,11 @@ perform_verify_integrity() {
     if [ ! -f "$INSTALLED_MANIFEST" ]; then
         echo -e "${YELLOW}⚠️ Integrity manifest not found ($INSTALLED_MANIFEST). Re-run 'sudo server update --force' or 'sudo ./block.sh'.${NC}"
         mesh_live_notify "cli" "network.error" "dialog-warning-symbolic" "normal" 100 1 \
-            "! Integrity Manifest Missing" \
-            "$(mesh_progress_bar 100)"$'\n'"Run sudo server update --force" 5000
+            "! Manifest Missing" \
+            "$(mesh_progress_bar 100)  Run sudo server update" 5000
         return 1
     fi
-    mesh_live_notify "cli" "security" "view-refresh-symbolic" "normal" 20 1 \
-        "⠋ Verifying SHA-256 Digests…" \
-        "$(mesh_progress_bar 20)"$'\n'"Scanning installed MESHGUARD files" 6000
-    sleep 0.12
+    mesh_animate_progress "cli" "view-refresh-symbolic" "Integrity" "Checking SHA-256" 10 50 4 0.07
     local rc=0 f owner checked_cnt=0
     if sha256sum -c "$INSTALLED_MANIFEST"; then
         echo -e "${GREEN}✓ SHA-256 digests verified cleanly against install manifest.${NC}"
@@ -2461,10 +2614,7 @@ perform_verify_integrity() {
         echo -e "${RED}❌ SHA-256 verification FAILED! Local files were modified.${NC}"
         rc=1
     fi
-    mesh_live_notify "cli" "security" "view-refresh-symbolic" "normal" 65 1 \
-        "⠹ Checking Root Ownership…" \
-        "$(mesh_progress_bar 65)"$'\n'"Auditing permissions on system binaries" 6000
-    sleep 0.12
+    mesh_animate_progress "cli" "view-refresh-symbolic" "Integrity" "Checking root:root" 60 95 3 0.07
     for f in "$INSTALL_DIR/common.sh" "$INSTALL_DIR/dns_probe.py" "$INSTALL_DIR/meshguard-update.svg" "$INSTALL_DIR/notify_action.sh" "$INSTALL_DIR/sathwik-dnsd" "/usr/local/bin/server"; do
         owner=$(stat -c '%u:%g' "$f" 2>/dev/null || echo "unknown")
         if [ "$owner" != "0:0" ]; then
@@ -2476,11 +2626,11 @@ perform_verify_integrity() {
         echo -e "${GREEN}✓ Root ownership (root:root) verified across all binaries.${NC}"
         mesh_live_notify "cli" "security" "object-select-symbolic" "normal" 100 1 \
             "✓ Integrity Verified" \
-            "$(mesh_progress_bar 100)"$'\n'"${checked_cnt:-6} SHA-256 digests OK · root:root" 5000
+            "$(mesh_progress_bar 100)  ${checked_cnt:-6}/6 OK · root:root" 4500
     else
         mesh_live_notify "cli" "network.error" "dialog-error-symbolic" "critical" 100 0 \
-            "✗ Integrity Check Failed" \
-            "$(mesh_progress_bar 100)"$'\n'"Modified file or unsafe ownership detected" 7000
+            "✗ Integrity Failed" \
+            "$(mesh_progress_bar 100)  File modified!" 6500
     fi
     return "$rc"
 }
@@ -2488,31 +2638,27 @@ perform_verify_integrity() {
 perform_secure_update() {
     local force_flag="${1:-}"
     echo -e "${CYAN}[1/4] Checking pinned origin (${UPDATE_REPO_BASE})...${NC}"
-    mesh_live_notify "cli" "security" "view-refresh-symbolic" "normal" 20 1 \
-        "⠋ [1/4] Checking Origin…" \
-        "$(mesh_progress_bar 20)"$'\n'"Verifying GitHub TLS 1.2 VERSION" 10000
+    mesh_animate_progress "cli" "view-refresh-symbolic" "Update 1/4" "Checking origin" 5 25 2 0.06
     local remote_ver
     if ! remote_ver=$(fetch_remote_version); then
         echo -e "${RED}❌ Failed to verify GitHub VERSION file over TLS 1.2 (zero redirects allowed).${NC}"
         mesh_live_notify "cli" "network.error" "dialog-error-symbolic" "normal" 100 0 \
-            "✗ Update Check Failed" \
-            "$(mesh_progress_bar 100)"$'\n'"Could not reach GitHub over TLS 1.2" 5000
+            "✗ Update Failed" \
+            "$(mesh_progress_bar 100)  GitHub unreachable" 5000
         exit 1
     fi
 
     if [ "$force_flag" != "--force" ] && ! version_gt "$remote_ver" "$MESHGUARD_VERSION"; then
         echo -e "${GREEN}✓ Already running latest MESHGUARD (v${MESHGUARD_VERSION}). Pass --force to reinstall.${NC}"
         mesh_live_notify "cli" "security" "object-select-symbolic" "normal" 100 1 \
-            "✓ Already Up to Date · v${MESHGUARD_VERSION}" \
-            "$(mesh_progress_bar 100)"$'\n'"No newer release found" 4000
+            "✓ Up to Date · v${MESHGUARD_VERSION}" \
+            "$(mesh_progress_bar 100)  No update needed" 4000
         rm -f "$AVAILABLE_UPDATE_FILE" 2>/dev/null || true
         exit 0
     fi
 
     echo -e "${CYAN}[2/4] Downloading release v${remote_ver} & SHA-256 manifest...${NC}"
-    mesh_live_notify "cli" "security" "view-refresh-symbolic" "normal" 50 1 \
-        "⠹ [2/4] Downloading v${remote_ver}…" \
-        "$(mesh_progress_bar 50)"$'\n'"Fetching installer & SHA-256 manifest" 15000
+    mesh_animate_progress "cli" "view-refresh-symbolic" "Update 2/4" "Downloading v${remote_ver}" 30 55 3 0.06
     ensure_run_dir
     umask 077
     local tmp_sha tmp_script
@@ -2525,7 +2671,7 @@ perform_secure_update() {
         echo -e "${RED}❌ Failed to fetch block.sh.sha256 from GitHub. Update aborted.${NC}"
         mesh_live_notify "cli" "network.error" "dialog-error-symbolic" "normal" 100 0 \
             "✗ Update Aborted" \
-            "$(mesh_progress_bar 100)"$'\n'"Failed to fetch SHA-256 manifest" 5000
+            "$(mesh_progress_bar 100)  Manifest fetch failed" 5000
         exit 1
     fi
 
@@ -2537,7 +2683,7 @@ perform_secure_update() {
         echo -e "${RED}❌ Invalid block.sh.sha256 manifest format from upstream. Update aborted.${NC}"
         mesh_live_notify "cli" "network.error" "dialog-error-symbolic" "normal" 100 0 \
             "✗ Update Aborted" \
-            "$(mesh_progress_bar 100)"$'\n'"Invalid SHA-256 manifest format" 5000
+            "$(mesh_progress_bar 100)  Invalid manifest" 5000
         exit 1
     fi
 
@@ -2547,14 +2693,12 @@ perform_secure_update() {
         echo -e "${RED}❌ Failed to download block.sh from GitHub. Update aborted.${NC}"
         mesh_live_notify "cli" "network.error" "dialog-error-symbolic" "normal" 100 0 \
             "✗ Update Aborted" \
-            "$(mesh_progress_bar 100)"$'\n'"Failed to download block.sh" 5000
+            "$(mesh_progress_bar 100)  Download failed" 5000
         exit 1
     fi
 
     echo -e "${CYAN}[3/4] Verifying SHA-256 checksum & bash syntax...${NC}"
-    mesh_live_notify "cli" "security" "view-refresh-symbolic" "normal" 80 1 \
-        "⠼ [3/4] Verifying SHA-256…" \
-        "$(mesh_progress_bar 80)"$'\n'"Checking signature & bash syntax" 10000
+    mesh_animate_progress "cli" "view-refresh-symbolic" "Update 3/4" "Verifying SHA-256" 65 90 3 0.06
     actual_hash=$(sha256sum "$tmp_script" | awk '{print $1}')
     if [ "$actual_hash" != "$expected_hash" ]; then
         rm -f -- "$tmp_script"
@@ -2564,7 +2708,7 @@ perform_secure_update() {
         echo -e "${RED}   Update aborted — installer may be corrupted or tampered.${NC}"
         mesh_live_notify "cli" "network.error" "dialog-error-symbolic" "critical" 100 0 \
             "✗ SHA-256 Mismatch!" \
-            "$(mesh_progress_bar 100)"$'\n'"Update aborted — file may be tampered" 7000
+            "$(mesh_progress_bar 100)  Tampered file blocked" 7000
         exit 1
     fi
     echo -e "${GREEN}✓ Cryptographic SHA-256 verification passed ($actual_hash).${NC}"
@@ -2574,7 +2718,7 @@ perform_secure_update() {
         echo -e "${RED}❌ Downloaded installer failed bash syntax check. Update aborted.${NC}"
         mesh_live_notify "cli" "network.error" "dialog-error-symbolic" "normal" 100 0 \
             "✗ Syntax Check Failed" \
-            "$(mesh_progress_bar 100)"$'\n'"Update aborted cleanly" 5000
+            "$(mesh_progress_bar 100)  Update aborted" 5000
         exit 1
     fi
     chmod 0700 "$tmp_script"
@@ -2582,8 +2726,8 @@ perform_secure_update() {
 
     echo -e "${CYAN}[4/4] Applying verified v${remote_ver} upgrade (preserving IP, mode & Tailscale login)...${NC}"
     mesh_live_notify "cli" "security" "object-select-symbolic" "normal" 100 1 \
-        "✓ Upgrading to v${remote_ver}" \
-        "$(mesh_progress_bar 100)"$'\n'"SHA-256 verified · Preserving settings" 5000
+        "✓ Upgrading · v${remote_ver}" \
+        "$(mesh_progress_bar 100)  SHA-256 verified" 5000
     exec bash -c 'rc=0; bash "$1" || rc=$?; rm -f -- "$1"; exit "$rc"' _ "$tmp_script"
 }
 
@@ -2787,7 +2931,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.5.0 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.6.0 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed
