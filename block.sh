@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.4.1)
+# MESHGUARD: SATHWIK SERVER MESH - HARDENED DNS DAEMON & CLI INSTALLER (v2.4.2)
 # Author: Sathwik (@sathwik4444)
 # Repository: https://github.com/sathwik4444/MESHGUARD
 # License: MIT
@@ -676,7 +676,7 @@ cat << 'EOF_COMMON' > "${COMMON_LIB}.tmp.$$"
 # Sourced by both sathwik-dnsd and /usr/local/bin/server
 
 # shellcheck disable=SC2034
-MESHGUARD_VERSION="2.4.1"
+MESHGUARD_VERSION="2.4.2"
 # Pinned trusted GitHub repository origin (updates strictly verified over TLS + SHA-256)
 # shellcheck disable=SC2034
 UPDATE_REPO_BASE="https://raw.githubusercontent.com/sathwik4444/MESHGUARD/main"
@@ -1027,8 +1027,30 @@ trap cleanup_ns EXIT INT TERM
 PREV_ID=""
 [ -f "$ID_FILE" ] && IFS= read -r PREV_ID < "$ID_FILE" 2>/dev/null || true
 
+# Use standards-compliant categories that never trigger desktop "silent" suppression
+# (shells like QuickShell/ii mute bare "-c network" as background noise).
+NOTIF_CATEGORY="security"
+case "$SLOT" in
+    anomaly)
+        NOTIF_CATEGORY="network.error"
+        ;;
+    update)
+        NOTIF_CATEGORY="security"
+        ;;
+    *)
+        case "$TITLE" in
+            *"Offline"*|*"Unstable"*|*"Bug"*|*"Down"*|*"Anomaly"*|*"Weak"*)
+                NOTIF_CATEGORY="network.error"
+                ;;
+            *)
+                NOTIF_CATEGORY="security"
+                ;;
+        esac
+        ;;
+esac
+
 if [ "$SLOT" = "update" ]; then
-    NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh · Updater" -c "network" -p -h boolean:resident:true)
+    NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh · Updater" -c "$NOTIF_CATEGORY" -p -h boolean:resident:true)
     if [ -f "$UPDATE_ICON_SVG" ]; then
         NS_ARGS+=(-i "$UPDATE_ICON_SVG")
     else
@@ -1039,7 +1061,7 @@ if [ "$SLOT" = "update" ]; then
     fi
     NS_ARGS+=(-A "default=Review & Install Update" -A "update=Install Now" -A "changelog=What's New" -A "later=Remind Later")
 else
-    NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "network" -p)
+    NS_ARGS=(-u "$URGENCY" -a "Sathwik Server Mesh" -c "$NOTIF_CATEGORY" -p)
     if [ -n "$PREV_ID" ] && [[ "$PREV_ID" =~ ^[0-9]+$ ]]; then
         NS_ARGS+=(-r "$PREV_ID")
     fi
@@ -1716,6 +1738,7 @@ CONSECUTIVE_HEALTHY=0
 CONSECUTIVE_FAILURE=0
 WARNED_FORCED_ON_OFFLINE=0
 LAST_NOTIF_TIME=0
+LAST_NOTIF_KIND=""
 NOTIF_COOLDOWN=180
 BOOT_GRACE_SEC=25
 BOOT_SILENT_NOTIFIED=0
@@ -1804,11 +1827,12 @@ while true; do
                         echo "[sathwik-dnsd] 🛡️ AdGuard Server ($VERIFIED_IP) verified ONLINE (${VERIFIED_MS} ms, RFC 1035 NOERROR). Switched to AdGuard DNS."
                         log_mesh_event "RECOVER" "HEALTHY" "$VERIFIED_IP" "${VERIFIED_MS:-0}" "Restored AdGuard Shield"
                         printf -v now '%(%s)T' -1
-                        if [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]; then
+                        if [ "$LAST_NOTIF_KIND" = "failover" ] || [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]; then
                             notify_desktop_users "route" "security-high" "normal" \
                                 "Sathwik Server Mesh • Shield Active" \
                                 "Protected via ${VERIFIED_IP} (${VERIFIED_MS} ms). All DNS queries are filtered cleanly."
                             LAST_NOTIF_TIME=$now
+                            LAST_NOTIF_KIND="recover"
                         fi
                     fi
                 elif [ -n "$CURRENT_SERVER" ] && [ "$CURRENT_SERVER" != "$VERIFIED_IP" ]; then
@@ -1838,6 +1862,7 @@ while true; do
                         elif [ $((now - LAST_NOTIF_TIME)) -ge "$NOTIF_COOLDOWN" ]; then
                             emit_fault_notification
                             LAST_NOTIF_TIME=$now
+                            LAST_NOTIF_KIND="failover"
                             BOOT_SILENT_NOTIFIED=0
                         fi
                     fi
@@ -1853,6 +1878,7 @@ while true; do
                             diagnose_adguard_fault
                             BOOT_SILENT_NOTIFIED=0
                             LAST_NOTIF_TIME=$now
+                            LAST_NOTIF_KIND="failover"
                             emit_fault_notification
                         fi
                     fi
@@ -2529,7 +2555,7 @@ EOF_SERVICE
 # 8. RUN INITIAL SETUP, TAILSCALE AUTH & START DAEMON
 # ------------------------------------------------------------------------------
 echo -e "${BOLD}============================================================${NC}"
-echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.4.1 HARDENED EDITION)${NC}"
+echo -e "${BOLD}🚀 INSTALLING SATHWIK SERVER MESH (v2.4.2 HARDENED EDITION)${NC}"
 echo -e "${BOLD}============================================================${NC}"
 
 install_tailscale_if_needed

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.2] - 2026-12-30
+
+### 🔔 Fixed: Hyprland / QuickShell Dynamic Island Popups & Stale Recovery Card
+- **Dynamic Island / Importance-Filter Visibility (`-c network.error` / `-c security`)**:
+  - *Root Cause:* `notify_action.sh` previously sent bare `-c "network"`, which notification daemons with importance classifiers (such as QuickShell `ii`'s Dynamic Island) automatically mute into the **`silent`** section (no popup, no sound).
+  - *Fix:* Switched to standards-compliant Freedesktop categories: `network.error` for offline/unstable/glitch/anomaly alerts and `security` for Shield Active & update alerts.
+- **Immediate Recovery Card Replacement (`LAST_NOTIF_KIND`)**:
+  - When AdGuard recovers inside the `180s` failover cooldown, `sathwik-dnsd` now replaces the previous **`Server Offline` / `Unstable Server Link`** card in-place with **`Shield Active`** immediately instead of leaving a stale warning on screen.
+
+---
+
 ## [2.4.1] - 2026-12-30
 
 ### 🐛 Critical Fixes: Tailscale DNS Fight, High-Latency False Offline & Notification Cleanup
